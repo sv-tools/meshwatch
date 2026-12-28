@@ -1,3 +1,4 @@
+use crate::license::LicenseChoice;
 use crate::renderer::{RenderMode, ViewSettings};
 use egui::{Align2, Color32, CornerRadius, Frame, Margin, RichText, Stroke};
 use mw_core::{
@@ -17,10 +18,13 @@ pub struct HudActions {
     pub revalidate: bool,
     pub select_tab: Option<u64>,
     pub close_tab: Option<u64>,
+    pub license_choice: Option<LicenseChoice>,
 }
 
 pub struct HudState {
     pub show_inspector: bool,
+    pub show_license_dialog: bool,
+    pub license_choice: Option<LicenseChoice>,
     pub validation_open: bool,
     pub budget_editor_open: bool,
     pub hovering_file: bool,
@@ -33,6 +37,8 @@ impl Default for HudState {
     fn default() -> Self {
         Self {
             show_inspector: true,
+            show_license_dialog: false,
+            license_choice: None,
             validation_open: true,
             budget_editor_open: false,
             hovering_file: false,
@@ -58,6 +64,7 @@ pub fn draw_hud(
         revalidate: false,
         select_tab: None,
         close_tab: None,
+        license_choice: None,
     };
 
     if hud.copied_notice_frames > 0 {
@@ -350,7 +357,135 @@ pub fn draw_hud(
             });
     }
 
+    // One-time welcome / honor-system license dialog (also reopenable from meshwatch -> License...)
+    if hud.show_license_dialog {
+        draw_license_dialog(ui, hud, &mut actions);
+    }
+
     actions
+}
+
+fn draw_license_dialog(ui: &mut egui::Ui, hud: &mut HudState, actions: &mut HudActions) {
+    use mw_core::about;
+
+    let is_first_run = hud.license_choice.is_none();
+    let title = if is_first_run {
+        "Welcome to meshwatch"
+    } else {
+        "meshwatch License"
+    };
+
+    let mut open = hud.show_license_dialog;
+    let mut win = egui::Window::new(title)
+        .collapsible(false)
+        .resizable(false)
+        .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
+        .fixed_size([460.0, 0.0])
+        .frame(
+            Frame::new()
+                .fill(Color32::from_rgb(20, 24, 32))
+                .corner_radius(CornerRadius::same(10))
+                .stroke(Stroke::new(1.0, Color32::from_rgb(62, 74, 96)))
+                .inner_margin(Margin::same(20)),
+        );
+    if !is_first_run {
+        win = win.open(&mut open);
+    }
+
+    win.show(ui.ctx(), |ui| {
+        ui.label(
+            RichText::new(
+                "meshwatch is local-first, zero-telemetry, and free for individuals, students, noncommercial use, and indie teams (< 10 people & < $10K/yr revenue).",
+            )
+            .color(Color32::from_rgb(214, 222, 234)),
+        );
+        ui.add_space(8.0);
+        ui.label(
+            RichText::new(
+                "If meshwatch saves you time — or you use it commercially — you can support development with a voluntary $10 payment. Honor system: no account, no license key, and no online verification.",
+            )
+            .small()
+            .color(Color32::from_rgb(158, 170, 188)),
+        );
+
+        if let Some(current) = hud.license_choice {
+            ui.add_space(10.0);
+            let (bg, fg) = match current {
+                LicenseChoice::Purchased => (
+                    Color32::from_rgb(22, 68, 42),
+                    Color32::from_rgb(142, 245, 178),
+                ),
+                LicenseChoice::Free => (
+                    Color32::from_rgb(30, 38, 52),
+                    Color32::from_rgb(184, 200, 222),
+                ),
+            };
+            Frame::new()
+                .fill(bg)
+                .corner_radius(CornerRadius::same(6))
+                .inner_margin(Margin::symmetric(10, 6))
+                .show(ui, |ui| {
+                    ui.label(
+                        RichText::new(format!("Current license: {}", current.label()))
+                            .small()
+                            .strong()
+                            .color(fg),
+                    );
+                });
+        }
+
+        ui.add_space(14.0);
+        ui.separator();
+        ui.add_space(12.0);
+
+        ui.columns(2, |cols| {
+            let free_btn = egui::Button::new(
+                RichText::new("Use Free Version").color(Color32::from_rgb(220, 226, 236)),
+            )
+            .fill(Color32::from_rgb(36, 42, 54))
+            .min_size(egui::vec2(cols[0].available_width(), 32.0));
+            if cols[0].add(free_btn).clicked() {
+                actions.license_choice = Some(LicenseChoice::Free);
+                hud.show_license_dialog = false;
+            }
+
+            let buy_btn = egui::Button::new(
+                RichText::new("Support ($10)")
+                    .strong()
+                    .color(Color32::WHITE),
+            )
+            .fill(Color32::from_rgb(36, 108, 196))
+            .min_size(egui::vec2(cols[1].available_width(), 32.0));
+            if cols[1].add(buy_btn).clicked() {
+                cols[1]
+                    .ctx()
+                    .open_url(egui::OpenUrl::new_tab(about::PURCHASE_URL));
+                actions.license_choice = Some(LicenseChoice::Purchased);
+                hud.show_license_dialog = false;
+            }
+        });
+
+        ui.add_space(10.0);
+        ui.horizontal(|ui| {
+            ui.hyperlink_to(
+                RichText::new("License terms (LICENSE.md)")
+                    .small()
+                    .color(Color32::from_rgb(130, 168, 220)),
+                format!("{}/blob/main/LICENSE.md", about::REPO_URL),
+            );
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.label(
+                    RichText::new("Shown once · meshwatch > License")
+                        .size(10.5)
+                        .color(Color32::from_rgb(122, 134, 152)),
+                );
+            });
+        });
+    });
+
+    if !is_first_run && !open {
+        hud.show_license_dialog = false;
+    }
 }
 
 fn draw_kpi_summary(

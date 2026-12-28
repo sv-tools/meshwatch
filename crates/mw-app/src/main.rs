@@ -1,5 +1,6 @@
 mod camera;
 mod hud;
+mod license;
 #[cfg(target_os = "macos")]
 mod macos;
 mod mcp;
@@ -8,13 +9,17 @@ mod renderer;
 
 use crate::camera::OrbitCamera;
 use crate::hud::{HudState, TabInfo, draw_hud};
+use crate::license::LicenseState;
+#[cfg(target_os = "macos")]
+use crate::mcp::MenuExportKind;
 use crate::mcp::{AppEvent, DEFAULT_MCP_PORT, McpCommand, McpToolOutput, spawn_mcp_server};
 use crate::recent::RecentFiles;
 use crate::renderer::{RenderMode, Renderer, ViewSettings};
 use glam::Vec3;
 use mw_core::{
     LoadedAsset, TextureUsage, ValidationPreset, ValidationReport, attach_external_texture,
-    infer_texture_usage_from_path, load_asset, validate_asset,
+    export_glb, export_obj, export_ply, export_stl, infer_texture_usage_from_path, load_asset,
+    validate_asset,
 };
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
@@ -53,6 +58,7 @@ struct App {
     hud: HudState,
     preset: ValidationPreset,
     recent: RecentFiles,
+    license: LicenseState,
 
     left_pressed: bool,
     right_pressed: bool,
@@ -67,8 +73,11 @@ impl App {
         mcp_port: Option<u16>,
         #[cfg(target_os = "macos")] event_proxy: EventLoopProxy<AppEvent>,
     ) -> Self {
+        let license = LicenseState::load_default();
         let hud = HudState {
             mcp_port,
+            show_license_dialog: license.needs_prompt(),
+            license_choice: license.choice(),
             ..Default::default()
         };
         Self {
@@ -87,6 +96,7 @@ impl App {
             hud,
             preset: ValidationPreset::default(),
             recent: RecentFiles::load_default(),
+            license,
             left_pressed: false,
             right_pressed: false,
             middle_pressed: false,
@@ -139,6 +149,15 @@ impl App {
             } else {
                 window.set_title("meshwatch — .glb Asset Inspector");
             }
+        }
+        #[cfg(target_os = "macos")]
+        {
+            let stem = self.active_tab().and_then(|t| {
+                Path::new(&t.asset.name)
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+            });
+            macos::set_active_asset_stem(stem);
         }
     }
 
@@ -222,6 +241,64 @@ impl App {
                 let _ = self.load_path(path, true);
             }
         }
+    }
+
+    #[cfg(target_os = "macos")]
+    fn export_active_tab(&mut self, kind: MenuExportKind, path: &Path) {
+        let result: Result<(), String> = match kind {
+            MenuExportKind::ScreenshotPng => self
+                .capture_screenshot(None, None, false, Some(path.to_path_buf()))
+                .map(|_| ()),
+            MenuExportKind::ReportJson => {
+                let Some(tab) = self.active_tab() else {
+                    self.hud.last_error = Some("No asset loaded to export".to_string());
+                    self.request_redraw();
+                    return;
+                };
+                let payload = json!({
+                    "asset": tab.asset.name,
+                    "path": tab.asset.path,
+                    "metrics": tab.asset.metrics,
+                    "report": tab.report,
+                });
+                serde_json::to_string_pretty(&payload)
+                    .map_err(|e| format!("failed to serialize report: {e}"))
+                    .and_then(|text| {
+                        std::fs::write(path, text)
+                            .map_err(|e| format!("failed to write {}: {e}", path.display()))
+                    })
+            }
+            MenuExportKind::Glb
+            | MenuExportKind::Obj
+            | MenuExportKind::Stl
+            | MenuExportKind::Ply => {
+                let Some(tab) = self.active_tab() else {
+                    self.hud.last_error = Some("No asset loaded to export".to_string());
+                    self.request_redraw();
+                    return;
+                };
+                match kind {
+                    MenuExportKind::Glb => export_glb(&tab.asset, path).map_err(|e| e.to_string()),
+                    MenuExportKind::Obj => export_obj(&tab.asset, path).map_err(|e| e.to_string()),
+                    MenuExportKind::Stl => export_stl(&tab.asset, path).map_err(|e| e.to_string()),
+                    MenuExportKind::Ply => export_ply(&tab.asset, path).map_err(|e| e.to_string()),
+                    _ => Ok(()),
+                }
+            }
+        };
+
+        match result {
+            Ok(()) => {
+                self.hud.last_error = None;
+                if matches!(kind, MenuExportKind::Glb) {
+                    self.record_recent_file(path);
+                }
+            }
+            Err(err) => {
+                self.hud.last_error = Some(format!("Export failed: {err}"));
+            }
+        }
+        self.request_redraw();
     }
 
     fn attach_texture_to_active_tab(
@@ -751,6 +828,12 @@ impl App {
                 self.revalidate_all_tabs();
                 needs_extra_redraw = true;
             }
+            if let Some(choice) = actions.license_choice {
+                self.license.set_choice(choice);
+                self.hud.license_choice = Some(choice);
+                self.hud.show_license_dialog = false;
+                needs_extra_redraw = true;
+            }
         }
 
         let current_active_id = self.active_tab_id;
@@ -828,6 +911,10 @@ impl ApplicationHandler<AppEvent> for App {
                 self.open_paths(&paths);
             }
             #[cfg(target_os = "macos")]
+            AppEvent::ExportActive { kind, path } => {
+                self.export_active_tab(kind, &path);
+            }
+            #[cfg(target_os = "macos")]
             AppEvent::ReloadActive => {
                 if let Some(path) = self.active_tab().and_then(|t| t.asset.path.clone()) {
                     let _ = self.load_path(&path, false);
@@ -843,6 +930,11 @@ impl ApplicationHandler<AppEvent> for App {
             AppEvent::ClearRecentFiles => {
                 self.recent.clear();
                 macos::update_recent_files_menu(self.recent.entries());
+            }
+            #[cfg(target_os = "macos")]
+            AppEvent::ShowLicenseDialog => {
+                self.hud.show_license_dialog = true;
+                self.request_redraw();
             }
         }
     }
