@@ -9,17 +9,35 @@ use winit::event_loop::EventLoopProxy;
 
 pub const DEFAULT_MCP_PORT: u16 = 7842;
 
+#[cfg(target_os = "macos")]
+#[derive(Debug, Clone, Copy)]
+pub enum MenuExportKind {
+    Glb,
+    Obj,
+    Stl,
+    Ply,
+    ScreenshotPng,
+    ReportJson,
+}
+
 #[derive(Debug)]
 pub enum AppEvent {
     Mcp(McpRequest),
     #[cfg(target_os = "macos")]
     OpenFiles(Vec<PathBuf>),
     #[cfg(target_os = "macos")]
+    ExportActive {
+        kind: MenuExportKind,
+        path: PathBuf,
+    },
+    #[cfg(target_os = "macos")]
     ReloadActive,
     #[cfg(target_os = "macos")]
     CloseActiveTab,
     #[cfg(target_os = "macos")]
     ClearRecentFiles,
+    #[cfg(target_os = "macos")]
+    ShowLicenseDialog,
 }
 
 #[derive(Debug)]

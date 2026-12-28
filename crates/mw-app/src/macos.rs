@@ -1,4 +1,4 @@
-use crate::mcp::AppEvent;
+use crate::mcp::{AppEvent, MenuExportKind};
 use crate::recent::format_recent_labels;
 use mw_core::about;
 use objc2::rc::Retained;
@@ -9,7 +9,7 @@ use objc2_app_kit::{
     NSAboutPanelOptionApplicationVersion, NSAboutPanelOptionCredits, NSAboutPanelOptionVersion,
     NSApplication, NSEventModifierFlags, NSImage, NSLinkAttributeName, NSMenu, NSMenuItem,
     NSModalResponseOK, NSMutableParagraphStyle, NSOpenPanel, NSParagraphStyleAttributeName,
-    NSTextAlignment,
+    NSSavePanel, NSTextAlignment,
 };
 use objc2_foundation::{
     MainThreadMarker, NSAttributedString, NSData, NSDictionary, NSMutableAttributedString,
@@ -31,6 +31,11 @@ define_class!(
         #[unsafe(method(showCustomAboutPanel:))]
         fn show_custom_about_panel(&self, _sender: Option<&AnyObject>) {
             show_native_about_panel();
+        }
+
+        #[unsafe(method(showLicenseDialog:))]
+        fn show_license_dialog(&self, _sender: Option<&AnyObject>) {
+            send_event(AppEvent::ShowLicenseDialog);
         }
 
         #[unsafe(method(openDocument:))]
@@ -60,6 +65,36 @@ define_class!(
             send_event(AppEvent::ClearRecentFiles);
         }
 
+        #[unsafe(method(saveAsGlb:))]
+        fn save_as_glb(&self, _sender: Option<&AnyObject>) {
+            show_save_dialog(MenuExportKind::Glb);
+        }
+
+        #[unsafe(method(exportObj:))]
+        fn export_obj(&self, _sender: Option<&AnyObject>) {
+            show_save_dialog(MenuExportKind::Obj);
+        }
+
+        #[unsafe(method(exportStl:))]
+        fn export_stl(&self, _sender: Option<&AnyObject>) {
+            show_save_dialog(MenuExportKind::Stl);
+        }
+
+        #[unsafe(method(exportPly:))]
+        fn export_ply(&self, _sender: Option<&AnyObject>) {
+            show_save_dialog(MenuExportKind::Ply);
+        }
+
+        #[unsafe(method(exportScreenshotPng:))]
+        fn export_screenshot_png(&self, _sender: Option<&AnyObject>) {
+            show_save_dialog(MenuExportKind::ScreenshotPng);
+        }
+
+        #[unsafe(method(exportReportJson:))]
+        fn export_report_json(&self, _sender: Option<&AnyObject>) {
+            show_save_dialog(MenuExportKind::ReportJson);
+        }
+
         #[unsafe(method(reloadActiveTab:))]
         fn reload_active_tab(&self, _sender: Option<&AnyObject>) {
             send_event(AppEvent::ReloadActive);
@@ -86,6 +121,13 @@ static MENU_TARGET: OnceLock<SendPtr<AnyObject>> = OnceLock::new();
 static RECENT_MENU: OnceLock<SendPtr<NSMenu>> = OnceLock::new();
 static EVENT_PROXY: OnceLock<EventLoopProxy<AppEvent>> = OnceLock::new();
 static RECENT_PATHS: OnceLock<Mutex<Vec<PathBuf>>> = OnceLock::new();
+static ACTIVE_STEM: OnceLock<Mutex<Option<String>>> = OnceLock::new();
+
+pub fn set_active_asset_stem(stem: Option<&str>) {
+    if let Ok(mut guard) = ACTIVE_STEM.get_or_init(|| Mutex::new(None)).lock() {
+        *guard = stem.map(str::to_string);
+    }
+}
 
 fn send_event(event: AppEvent) {
     if let Some(proxy) = EVENT_PROXY.get() {
@@ -149,6 +191,15 @@ pub fn install_app_icon_and_menus(proxy: EventLoopProxy<AppEvent>, initial_recen
                     item.setTarget(Some(target));
                     item.setAction(Some(sel!(showCustomAboutPanel:)));
                 }
+                let license_item = make_menu_item(
+                    mtm,
+                    "License…",
+                    "",
+                    NSEventModifierFlags::empty(),
+                    Some(target),
+                    Some(sel!(showLicenseDialog:)),
+                );
+                app_submenu.insertItem_atIndex(&license_item, i + 1);
                 break;
             }
         }
@@ -193,6 +244,71 @@ fn install_file_menu(mtm: MainThreadMarker, main_menu: &NSMenu, target: &AnyObje
 
     let raw_recent = Retained::into_raw(recent_menu);
     let _ = RECENT_MENU.set(SendPtr(raw_recent));
+
+    file_menu.addItem(&NSMenuItem::separatorItem(mtm));
+
+    // Save As... (Shift+Cmd+S) — self-contained .glb with embedded PNG PBR textures
+    let save_as_item = make_menu_item(
+        mtm,
+        "Save As…",
+        "s",
+        NSEventModifierFlags::Command | NSEventModifierFlags::Shift,
+        Some(target),
+        Some(sel!(saveAsGlb:)),
+    );
+    file_menu.addItem(&save_as_item);
+
+    // Export submenu
+    let export_title = NSString::from_str("Export");
+    let export_menu = NSMenu::initWithTitle(NSMenu::alloc(mtm), &export_title);
+    export_menu.setAutoenablesItems(false);
+
+    export_menu.addItem(&make_menu_item(
+        mtm,
+        "Wavefront OBJ (.obj + .mtl)…",
+        "",
+        NSEventModifierFlags::empty(),
+        Some(target),
+        Some(sel!(exportObj:)),
+    ));
+    export_menu.addItem(&make_menu_item(
+        mtm,
+        "Binary STL (.stl)…",
+        "",
+        NSEventModifierFlags::empty(),
+        Some(target),
+        Some(sel!(exportStl:)),
+    ));
+    export_menu.addItem(&make_menu_item(
+        mtm,
+        "Stanford PLY (.ply)…",
+        "",
+        NSEventModifierFlags::empty(),
+        Some(target),
+        Some(sel!(exportPly:)),
+    ));
+    export_menu.addItem(&NSMenuItem::separatorItem(mtm));
+    export_menu.addItem(&make_menu_item(
+        mtm,
+        "Screenshot (.png)…",
+        "",
+        NSEventModifierFlags::empty(),
+        Some(target),
+        Some(sel!(exportScreenshotPng:)),
+    ));
+    export_menu.addItem(&make_menu_item(
+        mtm,
+        "Validation Report (.json)…",
+        "",
+        NSEventModifierFlags::empty(),
+        Some(target),
+        Some(sel!(exportReportJson:)),
+    ));
+
+    let export_parent =
+        make_menu_item(mtm, "Export", "", NSEventModifierFlags::empty(), None, None);
+    export_parent.setSubmenu(Some(&export_menu));
+    file_menu.addItem(&export_parent);
 
     file_menu.addItem(&NSMenuItem::separatorItem(mtm));
 
@@ -341,6 +457,48 @@ pub fn show_open_file_dialog() {
 
     if !paths.is_empty() {
         send_event(AppEvent::OpenFiles(paths));
+    }
+}
+
+/// Opens a native macOS `NSSavePanel` for Save As (.glb) or Export (.obj/.stl/.ply/.png/.json).
+fn show_save_dialog(kind: MenuExportKind) {
+    let Some(mtm) = MainThreadMarker::new() else {
+        return;
+    };
+    let stem = ACTIVE_STEM
+        .get_or_init(|| Mutex::new(None))
+        .lock()
+        .ok()
+        .and_then(|g| g.clone())
+        .unwrap_or_else(|| "asset".to_string());
+
+    let (title, default_name) = match kind {
+        MenuExportKind::Glb => ("Save Self-Contained GLB", format!("{stem}.glb")),
+        MenuExportKind::Obj => ("Export Wavefront OBJ", format!("{stem}.obj")),
+        MenuExportKind::Stl => ("Export Binary STL", format!("{stem}.stl")),
+        MenuExportKind::Ply => ("Export Stanford PLY", format!("{stem}.ply")),
+        MenuExportKind::ScreenshotPng => ("Export Viewport Screenshot", format!("{stem}.png")),
+        MenuExportKind::ReportJson => ("Export Validation Report", format!("{stem}_report.json")),
+    };
+
+    let panel = NSSavePanel::savePanel(mtm);
+    panel.setCanCreateDirectories(true);
+    let ns_title = NSString::from_str(title);
+    panel.setTitle(Some(&ns_title));
+    let ns_name = NSString::from_str(&default_name);
+    panel.setNameFieldStringValue(&ns_name);
+
+    if panel.runModal() != NSModalResponseOK {
+        return;
+    }
+
+    if let Some(url) = panel.URL()
+        && let Some(ns_path) = url.path()
+    {
+        send_event(AppEvent::ExportActive {
+            kind,
+            path: PathBuf::from(ns_path.to_string()),
+        });
     }
 }
 

@@ -1,5 +1,5 @@
 use clap::{Parser, Subcommand};
-use mw_core::{CheckStatus, ValidationPreset, load_asset, validate_asset};
+use mw_core::{CheckStatus, ValidationPreset, export_asset, load_asset, validate_asset};
 use std::io::{self, BufRead, BufReader, IsTerminal, Read, Write};
 use std::net::TcpStream;
 use std::path::PathBuf;
@@ -80,6 +80,15 @@ enum Command {
         port: Option<u16>,
     },
 
+    /// Convert/repack a .glb/.gltf asset to .glb (self-contained), .obj, .stl, or .ply
+    Convert {
+        /// Source .glb or .gltf asset path
+        input: PathBuf,
+
+        /// Destination file path (.glb, .obj, .stl, or .ply)
+        output: PathBuf,
+    },
+
     /// Display application info, author bio, repository, and website links
     About {
         /// Emit machine-readable JSON output
@@ -124,6 +133,7 @@ fn main() -> ExitCode {
                 .unwrap_or(7842);
             run_mcp_stdio_bridge(&host, resolved_port)
         }
+        Command::Convert { input, output } => run_convert(input, output),
         Command::About { json } => run_about(json),
     }
 }
@@ -348,6 +358,28 @@ fn run_inspect(path: PathBuf, json: bool) -> ExitCode {
         }
     }
 
+    ExitCode::SUCCESS
+}
+
+fn run_convert(input: PathBuf, output: PathBuf) -> ExitCode {
+    let asset = match load_asset(&input) {
+        Ok(a) => a,
+        Err(err) => {
+            eprintln!("error: failed to load {}: {err}", input.display());
+            return ExitCode::from(2);
+        }
+    };
+    if let Err(err) = export_asset(&asset, &output) {
+        eprintln!("error: failed to export {}: {err}", output.display());
+        return ExitCode::from(2);
+    }
+    println!(
+        "Exported {} ({} tris, {} tex) -> {}",
+        asset.name,
+        asset.metrics.triangle_count,
+        asset.metrics.texture_count,
+        output.display()
+    );
     ExitCode::SUCCESS
 }
 
