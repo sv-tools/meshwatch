@@ -1,0 +1,29 @@
+[package]
+name = "mw-app"
+version.workspace = true
+edition.workspace = true
+license-file.workspace = true
+description = "Native macOS wgpu .glb asset inspector"
+
+[[bin]]
+name = "meshwatch"
+path = "src/main.rs"
+
+[dependencies]
+mw-core.workspace = true
+glam.workspace = true
+wgpu.workspace = true
+winit.workspace = true
+egui.workspace = true
+egui-wgpu.workspace = true
+egui-winit.workspace = true
+pollster.workspace = true
+bytemuck.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+png.workspace = true
+
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2.workspace = true
+objc2-foundation.workspace = true
+objc2-app-kit.workspace = true

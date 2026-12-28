@@ -1,0 +1,15 @@
+[package]
+name = "mw-cli"
+version.workspace = true
+edition.workspace = true
+license-file.workspace = true
+description = "Headless CLI validator for .glb/.gltf game assets"
+
+[[bin]]
+name = "meshwatch-cli"
+path = "src/main.rs"
+
+[dependencies]
+mw-core.workspace = true
+clap.workspace = true
+serde_json.workspace = true
