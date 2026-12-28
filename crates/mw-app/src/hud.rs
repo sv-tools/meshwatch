@@ -19,12 +19,14 @@ pub struct HudActions {
     pub select_tab: Option<u64>,
     pub close_tab: Option<u64>,
     pub license_choice: Option<LicenseChoice>,
+    pub hot_reload_toggled: Option<bool>,
 }
 
 pub struct HudState {
     pub show_inspector: bool,
     pub show_license_dialog: bool,
     pub license_choice: Option<LicenseChoice>,
+    pub hot_reload_enabled: bool,
     pub validation_open: bool,
     pub budget_editor_open: bool,
     pub hovering_file: bool,
@@ -39,6 +41,7 @@ impl Default for HudState {
             show_inspector: true,
             show_license_dialog: false,
             license_choice: None,
+            hot_reload_enabled: true,
             validation_open: true,
             budget_editor_open: false,
             hovering_file: false,
@@ -65,6 +68,7 @@ pub fn draw_hud(
         select_tab: None,
         close_tab: None,
         license_choice: None,
+        hot_reload_toggled: None,
     };
 
     if hud.copied_notice_frames > 0 {
@@ -135,6 +139,19 @@ pub fn draw_hud(
 
                 if ui.button("Frame (R)").clicked() {
                     actions.reset_camera = true;
+                }
+
+                ui.separator();
+                let mut watch = hud.hot_reload_enabled;
+                if ui
+                    .checkbox(&mut watch, "Auto-reload")
+                    .on_hover_text(
+                        "Automatically reload open models & external textures when saved on disk (preserves camera)",
+                    )
+                    .changed()
+                {
+                    hud.hot_reload_enabled = watch;
+                    actions.hot_reload_toggled = Some(watch);
                 }
 
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {

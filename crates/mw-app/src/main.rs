@@ -6,6 +6,7 @@ mod macos;
 mod mcp;
 mod recent;
 mod renderer;
+mod watcher;
 
 use crate::camera::OrbitCamera;
 use crate::hud::{HudState, TabInfo, draw_hud};
@@ -15,6 +16,7 @@ use crate::mcp::MenuExportKind;
 use crate::mcp::{AppEvent, DEFAULT_MCP_PORT, McpCommand, McpToolOutput, spawn_mcp_server};
 use crate::recent::RecentFiles;
 use crate::renderer::{RenderMode, Renderer, ViewSettings};
+use crate::watcher::HotReloader;
 use glam::Vec3;
 use mw_core::{
     LoadedAsset, TextureUsage, ValidationPreset, ValidationReport, attach_external_texture,
@@ -42,7 +44,6 @@ struct AssetTab {
 
 struct App {
     initial_paths: Vec<PathBuf>,
-    #[cfg(target_os = "macos")]
     event_proxy: EventLoopProxy<AppEvent>,
     window: Option<Arc<Window>>,
     renderer: Option<Renderer>,
@@ -59,6 +60,7 @@ struct App {
     preset: ValidationPreset,
     recent: RecentFiles,
     license: LicenseState,
+    watcher: HotReloader,
 
     left_pressed: bool,
     right_pressed: bool,
@@ -71,7 +73,7 @@ impl App {
     fn new(
         initial_paths: Vec<PathBuf>,
         mcp_port: Option<u16>,
-        #[cfg(target_os = "macos")] event_proxy: EventLoopProxy<AppEvent>,
+        event_proxy: EventLoopProxy<AppEvent>,
     ) -> Self {
         let license = LicenseState::load_default();
         let hud = HudState {
@@ -80,9 +82,12 @@ impl App {
             license_choice: license.choice(),
             ..Default::default()
         };
+        let watch_proxy = event_proxy.clone();
+        let watcher = HotReloader::start(hud.hot_reload_enabled, move |tab_id| {
+            let _ = watch_proxy.send_event(AppEvent::HotReloadTab(tab_id));
+        });
         Self {
             initial_paths,
-            #[cfg(target_os = "macos")]
             event_proxy,
             window: None,
             renderer: None,
@@ -97,6 +102,7 @@ impl App {
             preset: ValidationPreset::default(),
             recent: RecentFiles::load_default(),
             license,
+            watcher,
             left_pressed: false,
             right_pressed: false,
             middle_pressed: false,
@@ -187,6 +193,7 @@ impl App {
                     existing.report = report;
                     self.active_tab_id = Some(tab_id);
                     self.hud.last_error = None;
+                    self.watch_tab(tab_id);
                     self.record_recent_file(&canonical);
                     self.update_window_title();
                     self.request_redraw();
@@ -213,6 +220,7 @@ impl App {
                 });
                 self.active_tab_id = Some(tab_id);
                 self.hud.last_error = None;
+                self.watch_tab(tab_id);
                 self.record_recent_file(&canonical);
                 self.update_window_title();
                 self.request_redraw();
@@ -223,6 +231,76 @@ impl App {
                 self.hud.last_error = Some(msg.clone());
                 self.request_redraw();
                 Err(msg)
+            }
+        }
+    }
+
+    fn watched_paths_for_tab(tab: &AssetTab) -> Vec<PathBuf> {
+        let mut paths = Vec::new();
+        let primary = tab
+            .asset
+            .path
+            .clone()
+            .unwrap_or_else(|| tab.canonical_path.clone());
+        paths.push(primary.clone());
+
+        // For .gltf assets, also watch a sibling .bin buffer with the same stem if present.
+        if primary
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("gltf"))
+        {
+            let bin = primary.with_extension("bin");
+            if bin.exists() && !paths.contains(&bin) {
+                paths.push(bin);
+            }
+        }
+
+        for tex in &tab.asset.textures {
+            if let Some(src) = &tex.source_path
+                && !paths.contains(src)
+            {
+                paths.push(src.clone());
+            }
+        }
+        paths
+    }
+
+    fn watch_tab(&self, tab_id: u64) {
+        if let Some(tab) = self.tabs.iter().find(|t| t.id == tab_id) {
+            let paths = Self::watched_paths_for_tab(tab);
+            self.watcher.watch_tab(tab_id, paths);
+        }
+    }
+
+    fn hot_reload_tab(&mut self, tab_id: u64) {
+        let Some(path) = self.tabs.iter().find(|t| t.id == tab_id).map(|t| {
+            t.asset
+                .path
+                .clone()
+                .unwrap_or_else(|| t.canonical_path.clone())
+        }) else {
+            return;
+        };
+
+        match load_asset(&path) {
+            Ok(loaded) => {
+                let report = validate_asset(&loaded, &self.preset);
+                if let Some(renderer) = &mut self.renderer {
+                    renderer.upload_asset(tab_id, &loaded);
+                }
+                if let Some(tab) = self.tabs.iter_mut().find(|t| t.id == tab_id) {
+                    tab.asset = loaded;
+                    tab.report = report;
+                }
+                self.watch_tab(tab_id);
+                self.hud.last_error = None;
+                self.request_redraw();
+            }
+            Err(err) => {
+                self.hud.last_error =
+                    Some(format!("Hot reload failed for {}: {err}", path.display()));
+                self.request_redraw();
             }
         }
     }
@@ -338,6 +416,7 @@ impl App {
                 if let Some(renderer) = &mut self.renderer {
                     renderer.upload_asset(active_id, &tab.asset);
                 }
+                self.watch_tab(active_id);
                 self.hud.last_error = None;
                 self.request_redraw();
                 Ok(())
@@ -382,6 +461,7 @@ impl App {
             return Err(format!("no open tab with id {tab_id}"));
         };
         self.tabs.remove(pos);
+        self.watcher.unwatch_tab(tab_id);
         if let Some(renderer) = &mut self.renderer {
             renderer.remove_scene(tab_id);
         }
@@ -401,6 +481,7 @@ impl App {
 
     fn close_all_tabs(&mut self) {
         self.tabs.clear();
+        self.watcher.clear_tabs();
         self.active_tab_id = None;
         if let Some(renderer) = &mut self.renderer {
             renderer.clear_scenes();
@@ -469,6 +550,7 @@ impl App {
                 "show_grid": settings.show_grid,
                 "show_open_edges": settings.show_open_edges,
                 "show_inspector": self.hud.show_inspector,
+                "hot_reload_enabled": self.hud.hot_reload_enabled,
             },
             "camera": {
                 "target": camera.target.to_array(),
@@ -834,6 +916,10 @@ impl App {
                 self.hud.show_license_dialog = false;
                 needs_extra_redraw = true;
             }
+            if let Some(enabled) = actions.hot_reload_toggled {
+                self.watcher.set_enabled(enabled);
+                needs_extra_redraw = true;
+            }
         }
 
         let current_active_id = self.active_tab_id;
@@ -905,6 +991,11 @@ impl ApplicationHandler<AppEvent> for App {
             AppEvent::Mcp(req) => {
                 let result = self.handle_mcp_command(req.command);
                 let _ = req.reply.send(result);
+            }
+            AppEvent::HotReloadTab(tab_id) => {
+                if self.hud.hot_reload_enabled {
+                    self.hot_reload_tab(tab_id);
+                }
             }
             #[cfg(target_os = "macos")]
             AppEvent::OpenFiles(paths) => {
@@ -1187,11 +1278,6 @@ fn main() {
             },
         );
 
-    let mut app = App::new(
-        args.initial_paths,
-        active_port,
-        #[cfg(target_os = "macos")]
-        event_loop.create_proxy(),
-    );
+    let mut app = App::new(args.initial_paths, active_port, event_loop.create_proxy());
     event_loop.run_app(&mut app).expect("event loop error");
 }
