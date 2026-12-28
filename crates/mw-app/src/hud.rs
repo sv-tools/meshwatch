@@ -459,7 +459,7 @@ fn draw_license_dialog(ui: &mut egui::Ui, hud: &mut HudState, actions: &mut HudA
             if cols[1].add(buy_btn).clicked() {
                 cols[1]
                     .ctx()
-                    .open_url(egui::OpenUrl::new_tab(about::PURCHASE_URL));
+                    .open_url(egui::OpenUrl::new_tab(about::SPONSOR_ONE_TIME_URL));
                 actions.license_choice = Some(LicenseChoice::Purchased);
                 hud.show_license_dialog = false;
             }

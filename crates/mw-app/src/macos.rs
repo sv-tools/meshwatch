@@ -554,10 +554,8 @@ pub fn show_native_about_panel() {
 
 fn build_credits_attributed_string() -> Retained<NSAttributedString> {
     let body = format!(
-        "{}\n\nAbout Me\n{}\n{}\n\nGitHub: github.com/sv-tools/meshwatch\nWebsite: vilgelm.com",
+        "{}\n\nGitHub: github.com/sv-tools/meshwatch\nWebsite: vilgelm.com\nSponsor: github.com/sponsors/SVilgelm",
         about::DESCRIPTION,
-        about::AUTHOR_NAME,
-        about::AUTHOR_BIO,
     );
 
     let ns_body = NSString::from_str(&body);
@@ -578,6 +576,12 @@ fn build_credits_attributed_string() -> Retained<NSAttributedString> {
         about::REPO_URL,
     );
     add_link(&attr_str, &body, "vilgelm.com", about::WEBSITE_URL);
+    add_link(
+        &attr_str,
+        &body,
+        "github.com/sponsors/SVilgelm",
+        about::SPONSOR_URL,
+    );
 
     Retained::into_super(attr_str)
 }

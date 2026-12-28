@@ -7,5 +7,6 @@ pub const AUTHOR_NAME: &str = "Sergey Vilgelm";
 pub const AUTHOR_BIO: &str = "Principal Software Engineer (Python, Go, Rust)";
 pub const REPO_URL: &str = "https://github.com/sv-tools/meshwatch";
 pub const WEBSITE_URL: &str = "https://vilgelm.com";
-pub const PURCHASE_URL: &str = "https://github.com/sponsors/SVilgelm/sponsorships?tier_id=704241";
+pub const SPONSOR_URL: &str = "https://github.com/sponsors/SVilgelm";
+pub const SPONSOR_ONE_TIME_URL: &str = "https://github.com/sponsors/SVilgelm?frequency=one-time";
 pub const LICENSE: &str = "PolyForm Small Business (Custom: <10 people, <$10K/yr)";
