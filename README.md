@@ -83,9 +83,11 @@ cargo run -p mw-app -- assets/cube_valid.glb
 cargo test --workspace
 ```
 
-## License
+## License & Support
 
-Source-available under the [Meshwatch Small Business & Indie License](LICENSE.md) (adapted from PolyForm Small Business 1.0.0): free for individuals, students, noncommercial use, and indie/small businesses with **fewer than 10 individuals** and **less than $10,000 USD annual gross revenue**. Larger commercial use requires a paid license — contact Sergey Vilgelm at https://vilgelm.com.
+Source-available under the [Meshwatch Small Business & Indie License](LICENSE.md) (adapted from PolyForm Small Business 1.0.0): free for individuals, students, noncommercial use, and indie/small businesses with **fewer than 10 individuals** and **less than $10,000 USD annual gross revenue**.
+
+If `meshwatch` saves you time — or your organization exceeds the Small Business limit — you can support development with a voluntary **$10 one-time** contribution or a **$50 commercial team license** via [GitHub Sponsors](https://github.com/sponsors/SVilgelm?frequency=one-time) (honor system: no license keys or online verification). For custom invoicing or multi-studio terms, reach out via https://vilgelm.com.
 
 ## Contributing
 
