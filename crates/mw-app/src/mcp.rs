@@ -17,6 +17,7 @@ pub enum MenuExportKind {
     Stl,
     Ply,
     ScreenshotPng,
+    ReportCardPng,
     ReportJson,
 }
 
@@ -74,7 +75,11 @@ pub enum McpCommand {
         show_wireframe: Option<bool>,
         show_grid: Option<bool>,
         show_open_edges: Option<bool>,
+        show_bounds: Option<bool>,
         show_inspector: Option<bool>,
+        lighting_preset: Option<String>,
+        background_preset: Option<String>,
+        turntable: Option<bool>,
     },
     SetCamera {
         preset: Option<String>,
@@ -410,7 +415,17 @@ fn parse_tool_call(name: &str, args: &Value) -> Result<McpCommand, String> {
             show_wireframe: args.get("show_wireframe").and_then(Value::as_bool),
             show_grid: args.get("show_grid").and_then(Value::as_bool),
             show_open_edges: args.get("show_open_edges").and_then(Value::as_bool),
+            show_bounds: args.get("show_bounds").and_then(Value::as_bool),
             show_inspector: args.get("show_inspector").and_then(Value::as_bool),
+            lighting_preset: args
+                .get("lighting_preset")
+                .and_then(Value::as_str)
+                .map(str::to_string),
+            background_preset: args
+                .get("background_preset")
+                .and_then(Value::as_str)
+                .map(str::to_string),
+            turntable: args.get("turntable").and_then(Value::as_bool),
         }),
         "set_camera" => {
             let yaw_rad = args
@@ -571,13 +586,13 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "set_view",
-            "description": "Change render channel mode and visual overlays in the viewer.",
+            "description": "Change render channel mode, lighting/background presets, turntable spin, and visual overlays in the viewer.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "render_mode": {
                         "type": "string",
-                        "enum": ["pbr_lit", "base_color", "normal", "metallic", "roughness", "emissive", "ao", "uvs", "clay", "backfaces"],
+                        "enum": ["pbr_lit", "base_color", "normal", "metallic", "roughness", "emissive", "ao", "uvs", "uv_checker", "clay", "backfaces"],
                         "description": "Active PBR shading or isolated channel/diagnostic view."
                     },
                     "show_wireframe": {
@@ -590,11 +605,29 @@ fn tool_definitions() -> Value {
                     },
                     "show_open_edges": {
                         "type": "boolean",
-                        "description": "Toggle red highlight on open boundary edges (holes)."
+                        "description": "Toggle red open-edge and amber non-manifold edge highlights."
+                    },
+                    "show_bounds": {
+                        "type": "boolean",
+                        "description": "Toggle 3D bounding-box wireframe overlay."
                     },
                     "show_inspector": {
                         "type": "boolean",
                         "description": "Show or hide the right-hand inspector & validation panel."
+                    },
+                    "lighting_preset": {
+                        "type": "string",
+                        "enum": ["studio", "rim", "flat"],
+                        "description": "Procedural studio lighting rig preset."
+                    },
+                    "background_preset": {
+                        "type": "string",
+                        "enum": ["dark", "gray", "light"],
+                        "description": "Viewport backdrop color preset."
+                    },
+                    "turntable": {
+                        "type": "boolean",
+                        "description": "Toggle continuous smooth turntable yaw rotation."
                     }
                 },
                 "additionalProperties": false
@@ -790,6 +823,29 @@ mod tests {
                 height: Some(600),
                 include_hud: false,
                 save_path: None
+            }
+        ));
+
+        let view = parse_tool_call(
+            "set_view",
+            &json!({
+                "render_mode": "uv_checker",
+                "show_bounds": true,
+                "lighting_preset": "rim",
+                "background_preset": "gray",
+                "turntable": true
+            }),
+        )
+        .unwrap();
+        assert!(matches!(
+            view,
+            McpCommand::SetView {
+                render_mode: Some(_),
+                show_bounds: Some(true),
+                lighting_preset: Some(_),
+                background_preset: Some(_),
+                turntable: Some(true),
+                ..
             }
         ));
     }

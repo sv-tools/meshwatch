@@ -1461,7 +1461,7 @@ dependencies = [
 
 [[package]]
 name = "mw-app"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "bytemuck",
  "egui",
@@ -1482,7 +1482,7 @@ dependencies = [
 
 [[package]]
 name = "mw-cli"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "clap",
  "mw-core",
@@ -1491,7 +1491,7 @@ dependencies = [
 
 [[package]]
 name = "mw-core"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "glam",
  "gltf",

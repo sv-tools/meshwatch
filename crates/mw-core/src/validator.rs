@@ -342,9 +342,27 @@ fn check_orientation_and_scale(asset: &LoadedAsset, preset: &ValidationPreset) -
         )
     };
 
+    let pivot = asset.metrics.pivot;
+    let floor_note = if pivot.floor_offset_y.abs() <= 0.01 {
+        "grounded"
+    } else if pivot.floor_offset_y > 0.0 {
+        "above Y=0"
+    } else {
+        "below Y=0"
+    };
+
     let detail = Some(format!(
-        "Bounds min ({:.2}, {:.2}, {:.2}) to max ({:.2}, {:.2}, {:.2}) m; min dim {:.3} m",
-        bounds.min.x, bounds.min.y, bounds.min.z, bounds.max.x, bounds.max.y, bounds.max.z, min_dim
+        "Bounds min ({:.2}, {:.2}, {:.2}) to max ({:.2}, {:.2}, {:.2}) m (min dim {:.3} m); Floor Y: {:+.3} m ({floor_note}), XZ origin offset: ({:+.2}, {:+.2}) m",
+        bounds.min.x,
+        bounds.min.y,
+        bounds.min.z,
+        bounds.max.x,
+        bounds.max.y,
+        bounds.max.z,
+        min_dim,
+        pivot.floor_offset_y,
+        pivot.origin_offset_xz[0],
+        pivot.origin_offset_xz[1]
     ));
 
     CheckResult {

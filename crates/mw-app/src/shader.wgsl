@@ -2,9 +2,10 @@ struct CameraUniform {
     view_proj: mat4x4<f32>,
     camera_pos: vec4<f32>,
     // 0 = PBR Lit, 1 = Base Color, 2 = Normal, 3 = Metallic, 4 = Roughness,
-    // 5 = Emissive, 6 = AO, 7 = UVs, 8 = Clay, 9 = Backfaces
+    // 5 = Emissive, 6 = AO, 7 = UVs, 8 = Clay, 9 = Backfaces, 10 = UV Checker
     render_mode: u32,
-    _pad0: u32,
+    // 0 = Studio, 1 = Rim, 2 = Flat
+    lighting_preset: u32,
     _pad1: u32,
     _pad2: u32,
 };
@@ -139,6 +140,52 @@ fn eval_uv_checker(uv: vec2<f32>) -> vec3<f32> {
     return mix(vec3<f32>(checker_lum), uv_tint * checker_lum * 1.15, 0.42);
 }
 
+fn eval_texel_density_checker(uv: vec2<f32>) -> vec3<f32> {
+    let tile_uv = fract(uv);
+    // Quadrant tinting for immediate orientation & flipped-UV identification
+    let qx = step(0.5, tile_uv.x);
+    let qy = step(0.5, tile_uv.y);
+    var quad_color = vec3<f32>(0.90, 0.36, 0.34); // bottom-left: coral
+    if qx > 0.5 && qy < 0.5 {
+        quad_color = vec3<f32>(0.32, 0.66, 0.94); // bottom-right: sky blue
+    } else if qx < 0.5 && qy > 0.5 {
+        quad_color = vec3<f32>(0.34, 0.80, 0.54); // top-left: emerald
+    } else if qx > 0.5 && qy > 0.5 {
+        quad_color = vec3<f32>(0.94, 0.72, 0.28); // top-right: amber
+    }
+
+    // Multi-scale checkers: 8x8 macro + 32x32 micro
+    let macro_id = floor(uv * 8.0);
+    let micro_id = floor(uv * 32.0);
+    let macro_odd = abs((macro_id.x + macro_id.y) - 2.0 * floor((macro_id.x + macro_id.y) * 0.5));
+    let micro_odd = abs((micro_id.x + micro_id.y) - 2.0 * floor((micro_id.x + micro_id.y) * 0.5));
+
+    let base_lum = mix(0.22, 0.90, macro_odd) * mix(0.84, 1.0, micro_odd);
+    var col = mix(vec3<f32>(base_lum), quad_color * mix(0.32, 0.96, macro_odd), 0.46);
+
+    // Orientation cue inside each 8x8 cell (bright corner marker at local U<0.22, V<0.22)
+    let cell_uv = fract(uv * 8.0);
+    if cell_uv.x < 0.18 && cell_uv.y < 0.18 {
+        col = mix(col, vec3<f32>(1.0, 1.0, 1.0), 0.45);
+    }
+
+    // Crisp anti-aliased grid lines at 32x32, 8x8, and 1x1 tile boundaries
+    let fw = max(fwidth(uv), vec2<f32>(0.0005));
+    let g32 = abs(fract(uv * 32.0 - 0.5) - 0.5) / (fw * 32.0);
+    let line32 = 1.0 - clamp(min(g32.x, g32.y), 0.0, 1.0);
+
+    let g8 = abs(fract(uv * 8.0 - 0.5) - 0.5) / (fw * 8.0);
+    let line8 = 1.0 - clamp(min(g8.x, g8.y), 0.0, 1.0);
+
+    let g1 = abs(fract(uv - 0.5) - 0.5) / fw;
+    let line1 = 1.0 - clamp(min(g1.x, g1.y), 0.0, 1.0);
+
+    col = mix(col, vec3<f32>(0.10, 0.12, 0.16), line32 * 0.35);
+    col = mix(col, vec3<f32>(0.04, 0.05, 0.08), line8 * 0.65);
+    col = mix(col, vec3<f32>(1.0, 0.98, 0.90), line1 * 0.85);
+    return col;
+}
+
 @fragment
 fn fs_main(in: VertexOutput, @builtin(front_facing) is_front: bool) -> @location(0) vec4<f32> {
     let tex_albedo = textureSample(base_color_tex, mat_sampler, in.uv);
@@ -192,6 +239,9 @@ fn fs_main(in: VertexOutput, @builtin(front_facing) is_front: bool) -> @location
     if camera.render_mode == 7u {
         return vec4<f32>(eval_uv_checker(in.uv), 1.0);
     }
+    if camera.render_mode == 10u {
+        return vec4<f32>(eval_texel_density_checker(in.uv), 1.0);
+    }
 
     let v = normalize(camera.camera_pos.xyz - in.world_pos);
 
@@ -223,21 +273,42 @@ fn fs_main(in: VertexOutput, @builtin(front_facing) is_front: bool) -> @location
     let f0 = mix(vec3<f32>(0.04), albedo, metallic);
 
     var lo = vec3<f32>(0.0);
-    // Warm key light from front-top-right (+Z/+Y/+X)
-    lo += eval_dir_light(vec3<f32>(0.6, 0.85, 0.7), vec3<f32>(2.8, 2.7, 2.5), n, v, albedo, metallic, roughness, f0);
-    // Cool fill light from left
-    lo += eval_dir_light(vec3<f32>(-0.8, 0.35, 0.3), vec3<f32>(0.75, 0.88, 1.15), n, v, albedo, metallic, roughness, f0);
-    // Subtle back rim light
-    lo += eval_dir_light(vec3<f32>(-0.2, 0.5, -0.9), vec3<f32>(0.9, 0.95, 1.0), n, v, albedo, metallic, roughness, f0);
+    var sky = vec3<f32>(0.24, 0.28, 0.36);
+    var ground = vec3<f32>(0.09, 0.08, 0.08);
+    var amb_diff_scale = 0.65;
+    var amb_spec_scale = 0.55;
+
+    if camera.lighting_preset == 1u {
+        // Rim preset: dramatic silhouette rim lighting + subtle key
+        lo += eval_dir_light(vec3<f32>(0.35, 0.55, 0.85), vec3<f32>(0.75, 0.78, 0.85), n, v, albedo, metallic, roughness, f0);
+        lo += eval_dir_light(vec3<f32>(-0.85, 0.65, -0.65), vec3<f32>(3.6, 4.1, 4.8), n, v, albedo, metallic, roughness, f0);
+        lo += eval_dir_light(vec3<f32>(0.85, 0.45, -0.75), vec3<f32>(3.2, 2.5, 1.9), n, v, albedo, metallic, roughness, f0);
+        sky = vec3<f32>(0.11, 0.14, 0.20);
+        ground = vec3<f32>(0.04, 0.04, 0.05);
+        amb_diff_scale = 0.45;
+        amb_spec_scale = 0.70;
+    } else if camera.lighting_preset == 2u {
+        // Flat preset: even soft studio dome lighting for color & texture evaluation
+        lo += eval_dir_light(vec3<f32>(0.4, 0.9, 0.5), vec3<f32>(1.05, 1.05, 1.05), n, v, albedo, metallic, roughness, f0);
+        lo += eval_dir_light(vec3<f32>(-0.6, 0.4, -0.6), vec3<f32>(0.85, 0.85, 0.85), n, v, albedo, metallic, roughness, f0);
+        lo += eval_dir_light(vec3<f32>(0.0, -0.8, 0.4), vec3<f32>(0.55, 0.55, 0.55), n, v, albedo, metallic, roughness, f0);
+        sky = vec3<f32>(0.62, 0.63, 0.65);
+        ground = vec3<f32>(0.44, 0.44, 0.45);
+        amb_diff_scale = 1.05;
+        amb_spec_scale = 0.40;
+    } else {
+        // Studio preset (default): warm key + cool fill + subtle back rim
+        lo += eval_dir_light(vec3<f32>(0.6, 0.85, 0.7), vec3<f32>(2.8, 2.7, 2.5), n, v, albedo, metallic, roughness, f0);
+        lo += eval_dir_light(vec3<f32>(-0.8, 0.35, 0.3), vec3<f32>(0.75, 0.88, 1.15), n, v, albedo, metallic, roughness, f0);
+        lo += eval_dir_light(vec3<f32>(-0.2, 0.5, -0.9), vec3<f32>(0.9, 0.95, 1.0), n, v, albedo, metallic, roughness, f0);
+    }
 
     // Simple hemisphere ambient + specular IBL approximation modulated by AO
-    let sky = vec3<f32>(0.24, 0.28, 0.36);
-    let ground = vec3<f32>(0.09, 0.08, 0.08);
     let hemi = mix(ground, sky, n.y * 0.5 + 0.5);
     let r = reflect(-v, n);
     let env_spec = mix(ground * 1.4, sky * 2.2, r.y * 0.5 + 0.5) * (1.0 - roughness * 0.75);
     let fresnel_env = fresnel_schlick(max(dot(n, v), 0.0), f0);
-    let ambient = ((1.0 - metallic) * albedo * hemi * 0.65 + fresnel_env * env_spec * 0.55) * ao;
+    let ambient = ((1.0 - metallic) * albedo * hemi * amb_diff_scale + fresnel_env * env_spec * amb_spec_scale) * ao;
 
     let color = aces_tonemap(ambient + lo + emissive);
     return vec4<f32>(color, 1.0);
