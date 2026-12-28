@@ -1,10 +1,14 @@
 use crate::animation::AnimationData;
+use bytemuck::{Pod, Zeroable};
 use glam::Vec3;
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
 /// Interleaved mesh vertex in world space (meters, Y-up, +Z front).
-#[derive(Debug, Clone, Copy, PartialEq)]
+///
+/// `#[repr(C)]` + `Pod` matches the GPU vertex buffer layout directly for zero-copy uploads.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Pod, Zeroable)]
 pub struct Vertex {
     pub position: [f32; 3],
     pub normal: [f32; 3],

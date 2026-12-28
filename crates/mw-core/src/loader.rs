@@ -7,13 +7,37 @@ use crate::asset::{
     PivotMetrics, TextureData, TextureUsage, Vertex,
 };
 use crate::topology::analyze_topology;
-use glam::{Mat3, Mat4, Vec2, Vec3};
+use glam::{Mat3, Mat4, Quat, Vec2, Vec3};
 use gltf::mesh::Mode;
+use std::io::Cursor;
 use std::path::{Path, PathBuf};
 use thiserror::Error;
 
 const DEFAULT_WELD_EPSILON: f32 = 1e-4;
 const MAX_ANCESTOR_SEARCH_DEPTH: usize = 6;
+
+/// Controls how much work `load_asset_with_options` performs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LoadOptions {
+    /// When `true` (default), textures are decoded to RGBA8 pixels for GPU rendering / export.
+    /// When `false`, only image headers are parsed to read `(width, height)`, skipping full
+    /// pixel decompression (~50-100x faster for headless CLI validation).
+    pub decode_pixels: bool,
+}
+
+impl Default for LoadOptions {
+    fn default() -> Self {
+        Self {
+            decode_pixels: true,
+        }
+    }
+}
+
+impl LoadOptions {
+    pub const METADATA_ONLY: Self = Self {
+        decode_pixels: false,
+    };
+}
 
 #[derive(Debug, Error)]
 pub enum LoadError {
@@ -36,6 +60,20 @@ pub enum LoadError {
 /// unbound PBR slots, sibling maps such as `<stem>_albedo.png`, `<stem>_normal.png`, and
 /// `<stem>_orm.png` are also auto-discovered.
 pub fn load_asset(path: impl AsRef<Path>) -> Result<LoadedAsset, LoadError> {
+    load_asset_with_options(path, LoadOptions::default())
+}
+
+/// Loads a `.glb` or `.gltf` file reading only texture dimensions (headers) without
+/// decoding RGBA8 pixel data — ideal for headless CLI validation & inspection.
+pub fn load_asset_metadata(path: impl AsRef<Path>) -> Result<LoadedAsset, LoadError> {
+    load_asset_with_options(path, LoadOptions::METADATA_ONLY)
+}
+
+/// Loads a `.glb` or `.gltf` file with custom [`LoadOptions`].
+pub fn load_asset_with_options(
+    path: impl AsRef<Path>,
+    options: LoadOptions,
+) -> Result<LoadedAsset, LoadError> {
     let path = path.as_ref();
     let gltf = gltf::Gltf::open(path)?;
     let base_dir = path.parent();
@@ -45,7 +83,13 @@ pub fn load_asset(path: impl AsRef<Path>) -> Result<LoadedAsset, LoadError> {
         .and_then(|s| s.to_str())
         .unwrap_or("unnamed.glb")
         .to_string();
-    build_loaded_asset(name, Some(path.to_path_buf()), gltf.document, buffers)
+    build_loaded_asset(
+        name,
+        Some(path.to_path_buf()),
+        gltf.document,
+        buffers,
+        options,
+    )
 }
 
 /// Loads a `.glb` binary buffer from memory.
@@ -55,7 +99,13 @@ pub fn load_asset_from_bytes(
 ) -> Result<LoadedAsset, LoadError> {
     let gltf = gltf::Gltf::from_slice(bytes)?;
     let buffers = gltf::import_buffers(&gltf.document, None, gltf.blob)?;
-    build_loaded_asset(name.into(), None, gltf.document, buffers)
+    build_loaded_asset(
+        name.into(),
+        None,
+        gltf.document,
+        buffers,
+        LoadOptions::default(),
+    )
 }
 
 /// Infers a PBR texture channel from an image filename (e.g. `*_normal.png`, `*_orm.png`).
@@ -168,10 +218,11 @@ fn build_loaded_asset(
     path: Option<PathBuf>,
     document: gltf::Document,
     buffers: Vec<gltf::buffer::Data>,
+    options: LoadOptions,
 ) -> Result<LoadedAsset, LoadError> {
     let base_dir = path.as_deref().and_then(Path::parent);
     let (mut textures, image_remap, missing_textures) =
-        load_document_images(&document, &buffers, base_dir);
+        load_document_images(&document, &buffers, base_dir, options.decode_pixels);
 
     let mut materials: Vec<MaterialInfo> = Vec::new();
     for mat in document.materials() {
@@ -269,7 +320,13 @@ fn build_loaded_asset(
     // Auto-discover sibling PBR maps (e.g. `<stem>_albedo.png`, `<stem>_normal.png`, `<stem>_orm.png`)
     // when materials have unbound slots.
     if let Some(model_path) = path.as_deref() {
-        discover_sibling_textures(model_path, &mut primitives, &mut materials, &mut textures);
+        discover_sibling_textures(
+            model_path,
+            &mut primitives,
+            &mut materials,
+            &mut textures,
+            options.decode_pixels,
+        );
     }
 
     let mut bounds = BoundingBox::empty();
@@ -343,77 +400,213 @@ struct DecodedImage {
     rgba8: Vec<u8>,
 }
 
+enum ImageJob<'a> {
+    Embedded {
+        tex_name: Option<String>,
+        bytes: &'a [u8],
+    },
+    DataUri {
+        tex_name: Option<String>,
+        rest: &'a str,
+    },
+    ExternalFile {
+        tex_name: Option<String>,
+        uri: String,
+        resolved: PathBuf,
+    },
+    Missing(String),
+}
+
+enum ImageJobOutput {
+    Loaded {
+        tex_name: Option<String>,
+        decoded: DecodedImage,
+        source_path: Option<PathBuf>,
+        is_external: bool,
+    },
+    Missing(String),
+    None,
+}
+
+fn execute_image_job(job: ImageJob<'_>, decode_pixels: bool) -> ImageJobOutput {
+    match job {
+        ImageJob::Embedded { tex_name, bytes } => {
+            let res = if decode_pixels {
+                decode_image_bytes(bytes)
+            } else {
+                read_image_dimensions_bytes(bytes)
+            };
+            match res {
+                Ok(decoded) => ImageJobOutput::Loaded {
+                    tex_name,
+                    decoded,
+                    source_path: None,
+                    is_external: false,
+                },
+                Err(_) => ImageJobOutput::None,
+            }
+        }
+        ImageJob::DataUri { tex_name, rest } => match decode_data_uri(rest, decode_pixels) {
+            Ok(decoded) => ImageJobOutput::Loaded {
+                tex_name,
+                decoded,
+                source_path: None,
+                is_external: false,
+            },
+            Err(_) => ImageJobOutput::None,
+        },
+        ImageJob::ExternalFile {
+            tex_name,
+            uri,
+            resolved,
+        } => {
+            let res = if decode_pixels {
+                decode_image_file(&resolved)
+            } else {
+                read_image_dimensions_file(&resolved)
+            };
+            match res {
+                Ok(decoded) => ImageJobOutput::Loaded {
+                    tex_name,
+                    decoded,
+                    source_path: Some(resolved),
+                    is_external: true,
+                },
+                Err(_) => ImageJobOutput::Missing(format!(
+                    "{uri} (failed to decode {})",
+                    resolved.display()
+                )),
+            }
+        }
+        ImageJob::Missing(uri) => ImageJobOutput::Missing(uri),
+    }
+}
+
 fn load_document_images(
     document: &gltf::Document,
     buffers: &[gltf::buffer::Data],
     base_dir: Option<&Path>,
+    decode_pixels: bool,
 ) -> (Vec<TextureData>, Vec<Option<usize>>, Vec<String>) {
-    let mut textures = Vec::new();
-    let mut remap = Vec::with_capacity(document.images().len());
-    let mut missing = Vec::new();
+    let img_count = document.images().len();
+    let mut jobs: Vec<ImageJob<'_>> = Vec::with_capacity(img_count);
 
     for img in document.images() {
         let tex_name = img.name().map(str::to_string);
-        let loaded = match img.source() {
+        match img.source() {
             gltf::image::Source::View { view, .. } => {
                 let buf = &buffers[view.buffer().index()].0;
                 let start = view.offset();
                 let end = start + view.length();
                 if end <= buf.len() {
-                    decode_image_bytes(&buf[start..end])
-                        .ok()
-                        .map(|d| (d, None, false))
+                    jobs.push(ImageJob::Embedded {
+                        tex_name,
+                        bytes: &buf[start..end],
+                    });
                 } else {
-                    None
+                    jobs.push(ImageJob::Missing(
+                        tex_name.unwrap_or_else(|| "embedded_image".to_string()),
+                    ));
                 }
             }
             gltf::image::Source::Uri { uri, .. } => {
                 if let Some(rest) = uri.strip_prefix("data:") {
-                    decode_data_uri(rest).ok().map(|d| (d, None, false))
+                    jobs.push(ImageJob::DataUri { tex_name, rest });
                 } else if let Some(dir) = base_dir {
                     match resolve_external_uri(dir, uri) {
-                        Some(resolved) => match decode_image_file(&resolved) {
-                            Ok(d) => Some((d, Some(resolved), true)),
-                            Err(_) => {
-                                missing.push(format!(
-                                    "{uri} (failed to decode {})",
-                                    resolved.display()
-                                ));
-                                None
-                            }
-                        },
-                        None => {
-                            missing.push(uri.to_string());
-                            None
-                        }
+                        Some(resolved) => jobs.push(ImageJob::ExternalFile {
+                            tex_name,
+                            uri: uri.to_string(),
+                            resolved,
+                        }),
+                        None => jobs.push(ImageJob::Missing(uri.to_string())),
                     }
                 } else {
-                    missing.push(uri.to_string());
-                    None
+                    jobs.push(ImageJob::Missing(uri.to_string()));
                 }
             }
-        };
+        }
+    }
 
-        if let Some((decoded, source_path, is_external)) = loaded {
-            let idx = textures.len();
-            let fallback_name = source_path
-                .as_deref()
-                .and_then(|p| p.file_name())
-                .and_then(|s| s.to_str())
-                .map(str::to_string);
-            textures.push(TextureData {
-                index: idx,
-                name: tex_name.or(fallback_name),
-                width: decoded.width,
-                height: decoded.height,
-                rgba8: decoded.rgba8,
-                usages: Vec::new(),
+    // Parallelize full pixel decoding across cores using std::thread::scope (zero external crates).
+    let outputs: Vec<ImageJobOutput> = if decode_pixels && jobs.len() >= 2 {
+        let max_threads = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(1)
+            .min(jobs.len());
+        if max_threads > 1 {
+            let chunk_size = jobs.len().div_ceil(max_threads);
+            let mut results: Vec<ImageJobOutput> = Vec::with_capacity(jobs.len());
+            std::thread::scope(|s| {
+                let mut handles = Vec::with_capacity(max_threads);
+                let mut iter = jobs.into_iter();
+                loop {
+                    let chunk: Vec<ImageJob<'_>> = iter.by_ref().take(chunk_size).collect();
+                    if chunk.is_empty() {
+                        break;
+                    }
+                    handles.push(s.spawn(move || {
+                        chunk
+                            .into_iter()
+                            .map(|job| execute_image_job(job, true))
+                            .collect::<Vec<_>>()
+                    }));
+                }
+                for h in handles {
+                    if let Ok(part) = h.join() {
+                        results.extend(part);
+                    }
+                }
+            });
+            results
+        } else {
+            jobs.into_iter()
+                .map(|job| execute_image_job(job, decode_pixels))
+                .collect()
+        }
+    } else {
+        jobs.into_iter()
+            .map(|job| execute_image_job(job, decode_pixels))
+            .collect()
+    };
+
+    let mut textures = Vec::with_capacity(outputs.len());
+    let mut remap = Vec::with_capacity(outputs.len());
+    let mut missing = Vec::new();
+
+    for out in outputs {
+        match out {
+            ImageJobOutput::Loaded {
+                tex_name,
+                decoded,
                 source_path,
                 is_external,
-            });
-            remap.push(Some(idx));
-        } else {
-            remap.push(None);
+            } => {
+                let idx = textures.len();
+                let fallback_name = source_path
+                    .as_deref()
+                    .and_then(|p| p.file_name())
+                    .and_then(|s| s.to_str())
+                    .map(str::to_string);
+                textures.push(TextureData {
+                    index: idx,
+                    name: tex_name.or(fallback_name),
+                    width: decoded.width,
+                    height: decoded.height,
+                    rgba8: decoded.rgba8,
+                    usages: Vec::new(),
+                    source_path,
+                    is_external,
+                });
+                remap.push(Some(idx));
+            }
+            ImageJobOutput::Missing(msg) => {
+                missing.push(msg);
+                remap.push(None);
+            }
+            ImageJobOutput::None => {
+                remap.push(None);
+            }
         }
     }
 
@@ -460,6 +653,7 @@ fn discover_sibling_textures(
     primitives: &mut [MeshPrimitive],
     materials: &mut Vec<MaterialInfo>,
     textures: &mut Vec<TextureData>,
+    decode_pixels: bool,
 ) {
     let Some(dir) = model_path.parent() else {
         return;
@@ -546,12 +740,18 @@ fn discover_sibling_textures(
         None
     };
 
-    if bc_path.is_none()
-        && nrm_path.is_none()
-        && mr_path.is_none()
-        && emissive_path.is_none()
-        && ao_path.is_none()
-    {
+    let found: Vec<(PathBuf, TextureUsage)> = [
+        bc_path.map(|p| (p, TextureUsage::BaseColor)),
+        nrm_path.map(|p| (p, TextureUsage::Normal)),
+        mr_path.map(|p| (p, TextureUsage::MetallicRoughness)),
+        emissive_path.map(|p| (p, TextureUsage::Emissive)),
+        ao_path.map(|p| (p, TextureUsage::Occlusion)),
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
+
+    if found.is_empty() {
         return;
     }
 
@@ -567,8 +767,38 @@ fn discover_sibling_textures(
         }
     }
 
-    let mut push_ext = |p: PathBuf, usage: TextureUsage| -> Option<usize> {
-        let decoded = decode_image_file(&p).ok()?;
+    let decoded_siblings: Vec<(PathBuf, TextureUsage, Option<DecodedImage>)> =
+        if decode_pixels && found.len() >= 2 {
+            std::thread::scope(|s| {
+                let handles: Vec<_> = found
+                    .into_iter()
+                    .map(|(p, usage)| {
+                        s.spawn(move || {
+                            let img = decode_image_file(&p).ok();
+                            (p, usage, img)
+                        })
+                    })
+                    .collect();
+                handles.into_iter().filter_map(|h| h.join().ok()).collect()
+            })
+        } else {
+            found
+                .into_iter()
+                .map(|(p, usage)| {
+                    let img = if decode_pixels {
+                        decode_image_file(&p).ok()
+                    } else {
+                        read_image_dimensions_file(&p).ok()
+                    };
+                    (p, usage, img)
+                })
+                .collect()
+        };
+
+    for (p, usage, decoded) in decoded_siblings {
+        let Some(decoded) = decoded else {
+            continue;
+        };
         let idx = textures.len();
         let name = p.file_name().and_then(|s| s.to_str()).map(str::to_string);
         textures.push(TextureData {
@@ -581,54 +811,27 @@ fn discover_sibling_textures(
             source_path: Some(p),
             is_external: true,
         });
-        Some(idx)
-    };
-
-    if let Some(p) = bc_path
-        && let Some(idx) = push_ext(p, TextureUsage::BaseColor)
-    {
         for mat in materials.iter_mut() {
-            if mat.base_color_texture.is_none() {
-                mat.base_color_texture = Some(idx);
-            }
-        }
-    }
-    if let Some(p) = nrm_path
-        && let Some(idx) = push_ext(p, TextureUsage::Normal)
-    {
-        for mat in materials.iter_mut() {
-            if mat.normal_texture.is_none() {
-                mat.normal_texture = Some(idx);
-            }
-        }
-    }
-    if let Some(p) = mr_path
-        && let Some(idx) = push_ext(p, TextureUsage::MetallicRoughness)
-    {
-        for mat in materials.iter_mut() {
-            if mat.metallic_roughness_texture.is_none() {
-                mat.metallic_roughness_texture = Some(idx);
-            }
-        }
-    }
-    if let Some(p) = emissive_path
-        && let Some(idx) = push_ext(p, TextureUsage::Emissive)
-    {
-        for mat in materials.iter_mut() {
-            if mat.emissive_texture.is_none() {
-                mat.emissive_texture = Some(idx);
-                if mat.emissive_factor == [0.0, 0.0, 0.0] {
-                    mat.emissive_factor = [1.0, 1.0, 1.0];
+            match usage {
+                TextureUsage::BaseColor if mat.base_color_texture.is_none() => {
+                    mat.base_color_texture = Some(idx);
                 }
-            }
-        }
-    }
-    if let Some(p) = ao_path
-        && let Some(idx) = push_ext(p, TextureUsage::Occlusion)
-    {
-        for mat in materials.iter_mut() {
-            if mat.occlusion_texture.is_none() {
-                mat.occlusion_texture = Some(idx);
+                TextureUsage::Normal if mat.normal_texture.is_none() => {
+                    mat.normal_texture = Some(idx);
+                }
+                TextureUsage::MetallicRoughness if mat.metallic_roughness_texture.is_none() => {
+                    mat.metallic_roughness_texture = Some(idx);
+                }
+                TextureUsage::Emissive if mat.emissive_texture.is_none() => {
+                    mat.emissive_texture = Some(idx);
+                    if mat.emissive_factor == [0.0, 0.0, 0.0] {
+                        mat.emissive_factor = [1.0, 1.0, 1.0];
+                    }
+                }
+                TextureUsage::Occlusion if mat.occlusion_texture.is_none() => {
+                    mat.occlusion_texture = Some(idx);
+                }
+                _ => {}
             }
         }
     }
@@ -682,18 +885,42 @@ fn decode_image_file(path: &Path) -> Result<DecodedImage, LoadError> {
         path: path.to_path_buf(),
         source,
     })?;
-    let rgba = img.to_rgba8();
+    let rgba = img.into_rgba8();
     let (width, height) = rgba.dimensions();
     Ok(DecodedImage {
         width,
         height,
         rgba8: rgba.into_raw(),
+    })
+}
+
+fn read_image_dimensions_file(path: &Path) -> Result<DecodedImage, LoadError> {
+    let reader = image::ImageReader::open(path)
+        .map_err(|io| LoadError::Image {
+            path: path.to_path_buf(),
+            source: image::ImageError::IoError(io),
+        })?
+        .with_guessed_format()
+        .map_err(|io| LoadError::Image {
+            path: path.to_path_buf(),
+            source: image::ImageError::IoError(io),
+        })?;
+    let (width, height) = reader
+        .into_dimensions()
+        .map_err(|source| LoadError::Image {
+            path: path.to_path_buf(),
+            source,
+        })?;
+    Ok(DecodedImage {
+        width,
+        height,
+        rgba8: Vec::new(),
     })
 }
 
 fn decode_image_bytes(bytes: &[u8]) -> Result<DecodedImage, image::ImageError> {
     let img = image::load_from_memory(bytes)?;
-    let rgba = img.to_rgba8();
+    let rgba = img.into_rgba8();
     let (width, height) = rgba.dimensions();
     Ok(DecodedImage {
         width,
@@ -702,7 +929,19 @@ fn decode_image_bytes(bytes: &[u8]) -> Result<DecodedImage, image::ImageError> {
     })
 }
 
-fn decode_data_uri(rest: &str) -> Result<DecodedImage, String> {
+fn read_image_dimensions_bytes(bytes: &[u8]) -> Result<DecodedImage, image::ImageError> {
+    let reader = image::ImageReader::new(Cursor::new(bytes))
+        .with_guessed_format()
+        .map_err(image::ImageError::IoError)?;
+    let (width, height) = reader.into_dimensions()?;
+    Ok(DecodedImage {
+        width,
+        height,
+        rgba8: Vec::new(),
+    })
+}
+
+fn decode_data_uri(rest: &str, decode_pixels: bool) -> Result<DecodedImage, String> {
     let (meta, payload) = rest
         .split_once(',')
         .ok_or_else(|| "invalid data URI".to_string())?;
@@ -710,7 +949,11 @@ fn decode_data_uri(rest: &str) -> Result<DecodedImage, String> {
         return Err("non-base64 data URI not supported".to_string());
     }
     let bytes = decode_base64(payload)?;
-    decode_image_bytes(&bytes).map_err(|e| e.to_string())
+    if decode_pixels {
+        decode_image_bytes(&bytes).map_err(|e| e.to_string())
+    } else {
+        read_image_dimensions_bytes(&bytes).map_err(|e| e.to_string())
+    }
 }
 
 fn decode_base64(input: &str) -> Result<Vec<u8>, String> {
@@ -789,9 +1032,9 @@ fn parse_scene_nodes(document: &gltf::Document) -> Vec<SceneNode> {
                 index: node.index(),
                 name: node.name().map(str::to_string),
                 parent: None,
-                rest_translation: t,
-                rest_rotation: r,
-                rest_scale: s,
+                rest_translation: Vec3::from_array(t),
+                rest_rotation: Quat::from_array(r).normalize(),
+                rest_scale: Vec3::from_array(s),
             }
         })
         .collect();
@@ -820,10 +1063,10 @@ fn parse_skins(
             unique_joints.insert(j);
         }
         let reader = skin.reader(|buffer| Some(&buffers[buffer.index()]));
-        let inverse_bind_matrices: Vec<[[f32; 4]; 4]> = reader
+        let inverse_bind_matrices: Vec<Mat4> = reader
             .read_inverse_bind_matrices()
-            .map(|iter| iter.collect())
-            .unwrap_or_else(|| vec![Mat4::IDENTITY.to_cols_array_2d(); joints.len()]);
+            .map(|iter| iter.map(|m| Mat4::from_cols_array_2d(&m)).collect())
+            .unwrap_or_else(|| vec![Mat4::IDENTITY; joints.len()]);
         skins.push(SkinData {
             joints,
             inverse_bind_matrices,
@@ -976,17 +1219,14 @@ fn extract_mesh(
         if local_positions.is_empty() {
             continue;
         }
-        let raw_positions: Vec<Vec3> = local_positions
-            .iter()
-            .map(|&p| world.transform_point3(p))
-            .collect();
+        let is_identity = world == Mat4::IDENTITY;
 
-        let mut indices: Vec<u32> = match reader.read_indices() {
+        let raw_indices: Vec<u32> = match reader.read_indices() {
             Some(iter) => iter.into_u32().collect(),
-            None => (0..raw_positions.len() as u32).collect(),
+            None => (0..local_positions.len() as u32).collect(),
         };
 
-        indices = triangulate(prim.mode(), &indices);
+        let mut indices = triangulate(prim.mode(), raw_indices);
         if indices.len() < 3 {
             continue;
         }
@@ -1000,7 +1240,7 @@ fn extract_mesh(
         let uvs: Vec<Vec2> = reader
             .read_tex_coords(0)
             .map(|tc| tc.into_f32().map(Vec2::from_array).collect())
-            .unwrap_or_else(|| vec![Vec2::ZERO; raw_positions.len()]);
+            .unwrap_or_else(|| vec![Vec2::ZERO; local_positions.len()]);
 
         let local_normals: Vec<Vec3> = match reader.read_normals() {
             Some(iter) => iter
@@ -1008,48 +1248,66 @@ fn extract_mesh(
                 .collect(),
             None => compute_normals(&local_positions, &indices),
         };
-        let normals: Vec<Vec3> = local_normals
-            .iter()
-            .map(|&n| (normal_matrix * n).try_normalize().unwrap_or(Vec3::Y))
-            .collect();
 
         let local_tangents: Vec<[f32; 4]> = match reader.read_tangents() {
             Some(iter) => iter.collect(),
             None => compute_tangents(&local_positions, &local_normals, &uvs, &indices),
         };
-        let tangents: Vec<[f32; 4]> = local_tangents
-            .iter()
-            .map(|&t| {
-                let dir = (linear * Vec3::new(t[0], t[1], t[2]))
-                    .try_normalize()
-                    .unwrap_or(Vec3::X);
-                let w = if flip_winding { -t[3] } else { t[3] };
-                [dir.x, dir.y, dir.z, w]
-            })
-            .collect();
 
-        let vertices = (0..raw_positions.len())
-            .map(|i| Vertex {
-                position: raw_positions[i].to_array(),
-                normal: normals.get(i).copied().unwrap_or(Vec3::Y).to_array(),
-                tangent: tangents.get(i).copied().unwrap_or([1.0, 0.0, 0.0, 1.0]),
-                uv: uvs.get(i).copied().unwrap_or(Vec2::ZERO).to_array(),
-            })
-            .collect();
+        let vert_count = local_positions.len();
+        let vertices: Vec<Vertex> = if is_identity {
+            (0..vert_count)
+                .map(|i| Vertex {
+                    position: local_positions[i].to_array(),
+                    normal: local_normals.get(i).copied().unwrap_or(Vec3::Y).to_array(),
+                    tangent: local_tangents
+                        .get(i)
+                        .copied()
+                        .unwrap_or([1.0, 0.0, 0.0, 1.0]),
+                    uv: uvs.get(i).copied().unwrap_or(Vec2::ZERO).to_array(),
+                })
+                .collect()
+        } else {
+            (0..vert_count)
+                .map(|i| {
+                    let pos = world.transform_point3(local_positions[i]);
+                    let n = local_normals.get(i).copied().unwrap_or(Vec3::Y);
+                    let norm = (normal_matrix * n).try_normalize().unwrap_or(Vec3::Y);
+                    let t = local_tangents
+                        .get(i)
+                        .copied()
+                        .unwrap_or([1.0, 0.0, 0.0, 1.0]);
+                    let dir = (linear * Vec3::new(t[0], t[1], t[2]))
+                        .try_normalize()
+                        .unwrap_or(Vec3::X);
+                    let w = if flip_winding { -t[3] } else { t[3] };
+                    Vertex {
+                        position: pos.to_array(),
+                        normal: norm.to_array(),
+                        tangent: [dir.x, dir.y, dir.z, w],
+                        uv: uvs.get(i).copied().unwrap_or(Vec2::ZERO).to_array(),
+                    }
+                })
+                .collect()
+        };
 
         if capture_anim {
             if let Some(n_idx) = node_index {
-                let local_vertices = (0..local_positions.len())
-                    .map(|i| Vertex {
-                        position: local_positions[i].to_array(),
-                        normal: local_normals.get(i).copied().unwrap_or(Vec3::Y).to_array(),
-                        tangent: local_tangents
-                            .get(i)
-                            .copied()
-                            .unwrap_or([1.0, 0.0, 0.0, 1.0]),
-                        uv: uvs.get(i).copied().unwrap_or(Vec2::ZERO).to_array(),
-                    })
-                    .collect();
+                let local_vertices = if is_identity {
+                    vertices.clone()
+                } else {
+                    (0..vert_count)
+                        .map(|i| Vertex {
+                            position: local_positions[i].to_array(),
+                            normal: local_normals.get(i).copied().unwrap_or(Vec3::Y).to_array(),
+                            tangent: local_tangents
+                                .get(i)
+                                .copied()
+                                .unwrap_or([1.0, 0.0, 0.0, 1.0]),
+                            uv: uvs.get(i).copied().unwrap_or(Vec2::ZERO).to_array(),
+                        })
+                        .collect()
+                };
                 let joints: Vec<[u16; 4]> = reader
                     .read_joints(0)
                     .map(|j| j.into_u16().collect())
@@ -1080,11 +1338,12 @@ fn extract_mesh(
     }
 }
 
-fn triangulate(mode: Mode, indices: &[u32]) -> Vec<u32> {
+fn triangulate(mode: Mode, mut indices: Vec<u32>) -> Vec<u32> {
     match mode {
         Mode::Triangles => {
             let valid_len = indices.len() - (indices.len() % 3);
-            indices[..valid_len].to_vec()
+            indices.truncate(valid_len);
+            indices
         }
         Mode::TriangleStrip => {
             if indices.len() < 3 {
@@ -1128,10 +1387,10 @@ fn compute_normals(positions: &[Vec3], indices: &[u32]) -> Vec<Vec3> {
         accum[i1] += face_normal;
         accum[i2] += face_normal;
     }
+    for n in &mut accum {
+        *n = n.try_normalize().unwrap_or(Vec3::Y);
+    }
     accum
-        .into_iter()
-        .map(|n| n.try_normalize().unwrap_or(Vec3::Y))
-        .collect()
 }
 
 fn compute_tangents(

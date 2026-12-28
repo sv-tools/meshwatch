@@ -1,7 +1,6 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime};
 
@@ -30,50 +29,108 @@ struct WatchedTab {
     paths: Vec<PathBuf>,
     baseline: Vec<Option<FileStamp>>,
     pending_snapshot: Option<(Vec<Option<FileStamp>>, Instant)>,
+    generation: u64,
 }
 
 struct WatcherState {
     enabled: bool,
+    stopped: bool,
+    next_generation: u64,
     tabs: HashMap<u64, WatchedTab>,
 }
 
 /// Zero-dependency background file watcher supporting atomic saves (write+rename)
-/// with write-stability debouncing so half-written exports never trigger reload errors.
+/// with write-stability debouncing.
+///
+/// Uses a `Condvar` to park completely when disabled or when no tabs are watched,
+/// and performs all `std::fs::metadata` syscalls outside the mutex so the UI thread
+/// never stalls on filesystem I/O.
 pub struct HotReloader {
-    state: Arc<Mutex<WatcherState>>,
-    stop: Arc<AtomicBool>,
+    shared: Arc<(Mutex<WatcherState>, Condvar)>,
 }
 
 impl HotReloader {
     pub fn start(enabled: bool, on_change: impl Fn(u64) + Send + 'static) -> Self {
-        let state = Arc::new(Mutex::new(WatcherState {
-            enabled,
-            tabs: HashMap::new(),
-        }));
-        let stop = Arc::new(AtomicBool::new(false));
+        let shared = Arc::new((
+            Mutex::new(WatcherState {
+                enabled,
+                stopped: false,
+                next_generation: 1,
+                tabs: HashMap::new(),
+            }),
+            Condvar::new(),
+        ));
 
-        let thread_state = Arc::clone(&state);
-        let thread_stop = Arc::clone(&stop);
+        let thread_shared = Arc::clone(&shared);
 
         thread::Builder::new()
             .name("mw-hot-reload".to_string())
             .spawn(move || {
-                while !thread_stop.load(Ordering::Relaxed) {
-                    thread::sleep(POLL_INTERVAL);
-                    if thread_stop.load(Ordering::Relaxed) {
-                        break;
+                let (lock, cvar) = &*thread_shared;
+                let mut poll_batch: Vec<(u64, u64, Vec<PathBuf>)> = Vec::new();
+                let mut stat_results: Vec<(u64, u64, Vec<Option<FileStamp>>)> = Vec::new();
+                let mut triggered: Vec<u64> = Vec::new();
+
+                loop {
+                    // 1. Wait until enabled & non-empty (or stopped), then snapshot paths under lock.
+                    poll_batch.clear();
+                    {
+                        let Ok(mut guard) = lock.lock() else {
+                            break;
+                        };
+                        while !guard.stopped && (!guard.enabled || guard.tabs.is_empty()) {
+                            guard = match cvar.wait(guard) {
+                                Ok(g) => g,
+                                Err(_) => return,
+                            };
+                        }
+                        if guard.stopped {
+                            break;
+                        }
+                        // Sleep for POLL_INTERVAL interruptibly so stop / toggle wakes immediately.
+                        let (g, _) = match cvar.wait_timeout(guard, POLL_INTERVAL) {
+                            Ok(pair) => pair,
+                            Err(_) => return,
+                        };
+                        if g.stopped {
+                            break;
+                        }
+                        if !g.enabled || g.tabs.is_empty() {
+                            continue;
+                        }
+                        for (&tab_id, entry) in &g.tabs {
+                            poll_batch.push((tab_id, entry.generation, entry.paths.clone()));
+                        }
                     }
 
-                    let mut triggered = Vec::new();
-                    if let Ok(mut guard) = thread_state.lock()
-                        && guard.enabled
-                    {
-                        let now = Instant::now();
-                        for (&tab_id, entry) in &mut guard.tabs {
-                            let current = snapshot_paths(&entry.paths);
+                    // 2. Run all filesystem stat() syscalls WITHOUT holding the mutex.
+                    stat_results.clear();
+                    for (tab_id, generation, paths) in poll_batch.drain(..) {
+                        let stamps = snapshot_paths(&paths);
+                        stat_results.push((tab_id, generation, stamps));
+                    }
 
-                            // If any previously-existing file is momentarily absent (mid-atomic-rename),
-                            // wait until it reappears instead of firing a spurious error.
+                    // 3. Re-acquire lock briefly to compare stamps and advance debounce timers.
+                    triggered.clear();
+                    {
+                        let Ok(mut guard) = lock.lock() else {
+                            break;
+                        };
+                        if guard.stopped || !guard.enabled {
+                            continue;
+                        }
+                        let now = Instant::now();
+                        for (tab_id, generation, current) in stat_results.drain(..) {
+                            let Some(entry) = guard.tabs.get_mut(&tab_id) else {
+                                continue;
+                            };
+                            // Ignore stale poll results if tab was re-watched while stat() ran.
+                            if entry.generation != generation
+                                || entry.baseline.len() != current.len()
+                            {
+                                continue;
+                            }
+
                             let missing_during_write = entry
                                 .baseline
                                 .iter()
@@ -104,56 +161,92 @@ impl HotReloader {
                         }
                     }
 
-                    for tab_id in triggered {
+                    for tab_id in triggered.drain(..) {
                         on_change(tab_id);
                     }
                 }
             })
             .expect("failed to spawn hot-reload watcher thread");
 
-        Self { state, stop }
+        Self { shared }
     }
 
     pub fn set_enabled(&self, enabled: bool) {
-        if let Ok(mut guard) = self.state.lock() {
+        let (lock, cvar) = &*self.shared;
+        // Collect paths under lock, stat outside lock when re-enabling.
+        let rebaseline_targets: Option<Vec<(u64, u64, Vec<PathBuf>)>> = {
+            let Ok(mut guard) = lock.lock() else {
+                return;
+            };
             if enabled && !guard.enabled {
-                // Re-baseline all watched tabs when re-enabling so edits made
-                // while paused don't immediately fire a stale reload.
-                for entry in guard.tabs.values_mut() {
-                    entry.baseline = snapshot_paths(&entry.paths);
-                    entry.pending_snapshot = None;
+                let list = guard
+                    .tabs
+                    .iter()
+                    .map(|(&id, e)| (id, e.generation, e.paths.clone()))
+                    .collect();
+                Some(list)
+            } else {
+                if !enabled {
+                    for entry in guard.tabs.values_mut() {
+                        entry.pending_snapshot = None;
+                    }
                 }
-            } else if !enabled {
-                for entry in guard.tabs.values_mut() {
-                    entry.pending_snapshot = None;
-                }
+                guard.enabled = enabled;
+                cvar.notify_one();
+                None
             }
-            guard.enabled = enabled;
+        };
+
+        if let Some(targets) = rebaseline_targets {
+            let fresh: Vec<(u64, u64, Vec<Option<FileStamp>>)> = targets
+                .into_iter()
+                .map(|(id, generation, paths)| (id, generation, snapshot_paths(&paths)))
+                .collect();
+            if let Ok(mut guard) = lock.lock() {
+                for (id, generation, stamps) in fresh {
+                    if let Some(entry) = guard.tabs.get_mut(&id)
+                        && entry.generation == generation
+                    {
+                        entry.baseline = stamps;
+                        entry.pending_snapshot = None;
+                    }
+                }
+                guard.enabled = true;
+                cvar.notify_one();
+            }
         }
     }
 
     pub fn watch_tab(&self, tab_id: u64, paths: Vec<PathBuf>) {
+        // Snapshot baseline stamps BEFORE acquiring the mutex.
         let baseline = snapshot_paths(&paths);
-        if let Ok(mut guard) = self.state.lock() {
+        let (lock, cvar) = &*self.shared;
+        if let Ok(mut guard) = lock.lock() {
+            let generation = guard.next_generation;
+            guard.next_generation += 1;
             guard.tabs.insert(
                 tab_id,
                 WatchedTab {
                     paths,
                     baseline,
                     pending_snapshot: None,
+                    generation,
                 },
             );
+            cvar.notify_one();
         }
     }
 
     pub fn unwatch_tab(&self, tab_id: u64) {
-        if let Ok(mut guard) = self.state.lock() {
+        let (lock, _) = &*self.shared;
+        if let Ok(mut guard) = lock.lock() {
             guard.tabs.remove(&tab_id);
         }
     }
 
     pub fn clear_tabs(&self) {
-        if let Ok(mut guard) = self.state.lock() {
+        let (lock, _) = &*self.shared;
+        if let Ok(mut guard) = lock.lock() {
             guard.tabs.clear();
         }
     }
@@ -161,7 +254,11 @@ impl HotReloader {
 
 impl Drop for HotReloader {
     fn drop(&mut self) {
-        self.stop.store(true, Ordering::Relaxed);
+        let (lock, cvar) = &*self.shared;
+        if let Ok(mut guard) = lock.lock() {
+            guard.stopped = true;
+            cvar.notify_all();
+        }
     }
 }
 

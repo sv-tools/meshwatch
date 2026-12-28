@@ -44,7 +44,7 @@ pub struct PresetSourceInfo<'a> {
 pub struct HudActions {
     pub reset_camera: bool,
     pub reload_active: bool,
-    pub revalidate: bool,
+    pub updated_preset: Option<ValidationPreset>,
     pub reset_preset: bool,
     pub select_tab: Option<u64>,
     pub close_tab: Option<u64>,
@@ -93,7 +93,7 @@ pub fn draw_hud(
     tabs: &[TabInfo<'_>],
     compare_tab_id: Option<u64>,
     settings: &mut ViewSettings,
-    preset: &mut ValidationPreset,
+    preset: &ValidationPreset,
     preset_info: PresetSourceInfo<'_>,
     asset: Option<&LoadedAsset>,
     compare_asset: Option<&LoadedAsset>,
@@ -103,7 +103,7 @@ pub fn draw_hud(
     let mut actions = HudActions {
         reset_camera: false,
         reload_active: false,
-        revalidate: false,
+        updated_preset: None,
         reset_preset: false,
         select_tab: None,
         close_tab: None,
@@ -887,7 +887,7 @@ fn kpi_cell(ui: &mut egui::Ui, label: &str, value: &str, value_color: Color32) -
 fn draw_budget_rules_section(
     ui: &mut egui::Ui,
     hud: &HudState,
-    preset: &mut ValidationPreset,
+    preset: &ValidationPreset,
     preset_info: PresetSourceInfo<'_>,
     actions: &mut HudActions,
 ) {
@@ -927,11 +927,12 @@ fn draw_budget_rules_section(
         .id_salt("budget_rules_top")
         .default_open(hud.budget_editor_open)
         .show(ui, |ui| {
+            let mut edited = preset.clone();
             let mut changed = false;
 
             if let Some(src) = preset_info.source_path {
                 ui.horizontal_wrapped(|ui| {
-                    let mut note = format!("Source: .meshwatch.toml ({})", preset.name);
+                    let mut note = format!("Source: .meshwatch.toml ({})", edited.name);
                     if let Some(ov) = preset_info.matched_override {
                         note.push_str(&format!(" · glob: {ov}"));
                     }
@@ -970,7 +971,7 @@ fn draw_budget_rules_section(
                     )
                     .clicked()
                 {
-                    *preset = ValidationPreset::default();
+                    edited = ValidationPreset::default();
                     changed = true;
                 }
                 if ui
@@ -980,12 +981,12 @@ fn draw_budget_rules_section(
                     )
                     .clicked()
                 {
-                    preset.name = "Character Asset".to_string();
-                    preset.geometry.max_triangles = 40_000;
-                    preset.geometry.warn_triangles = 35_000;
-                    preset.materials.max_materials = 2;
-                    preset.textures.max_resolution = 2048;
-                    preset.topology.require_watertight = false;
+                    edited.name = "Character Asset".to_string();
+                    edited.geometry.max_triangles = 40_000;
+                    edited.geometry.warn_triangles = 35_000;
+                    edited.materials.max_materials = 2;
+                    edited.textures.max_resolution = 2048;
+                    edited.topology.require_watertight = false;
                     changed = true;
                 }
                 if ui
@@ -995,12 +996,12 @@ fn draw_budget_rules_section(
                     )
                     .clicked()
                 {
-                    preset.name = "HD Ship / Trim Sheet".to_string();
-                    preset.geometry.max_triangles = 25_000;
-                    preset.geometry.warn_triangles = 20_000;
-                    preset.materials.max_materials = 4;
-                    preset.textures.max_resolution = 4096;
-                    preset.topology.require_watertight = false;
+                    edited.name = "HD Ship / Trim Sheet".to_string();
+                    edited.geometry.max_triangles = 25_000;
+                    edited.geometry.warn_triangles = 20_000;
+                    edited.materials.max_materials = 4;
+                    edited.textures.max_resolution = 4096;
+                    edited.topology.require_watertight = false;
                     changed = true;
                 }
             });
@@ -1017,7 +1018,7 @@ fn draw_budget_rules_section(
                     );
                     changed |= ui
                         .add(
-                            egui::DragValue::new(&mut preset.geometry.max_triangles)
+                            egui::DragValue::new(&mut edited.geometry.max_triangles)
                                 .speed(250)
                                 .range(100..=500_000),
                         )
@@ -1031,7 +1032,7 @@ fn draw_budget_rules_section(
                     );
                     changed |= ui
                         .add(
-                            egui::DragValue::new(&mut preset.materials.max_materials)
+                            egui::DragValue::new(&mut edited.materials.max_materials)
                                 .speed(1)
                                 .range(1..=64),
                         )
@@ -1045,7 +1046,7 @@ fn draw_budget_rules_section(
                     );
                     changed |= ui
                         .add(
-                            egui::DragValue::new(&mut preset.textures.max_resolution)
+                            egui::DragValue::new(&mut edited.textures.max_resolution)
                                 .speed(64)
                                 .range(64..=8192),
                         )
@@ -1055,16 +1056,16 @@ fn draw_budget_rules_section(
 
             changed |= ui
                 .checkbox(
-                    &mut preset.topology.require_watertight,
+                    &mut edited.topology.require_watertight,
                     "Require watertight mesh (0 open edges)",
                 )
                 .changed();
 
             if changed {
-                if preset.geometry.warn_triangles > preset.geometry.max_triangles {
-                    preset.geometry.warn_triangles = preset.geometry.max_triangles;
+                if edited.geometry.warn_triangles > edited.geometry.max_triangles {
+                    edited.geometry.warn_triangles = edited.geometry.max_triangles;
                 }
-                actions.revalidate = true;
+                actions.updated_preset = Some(edited);
             }
         });
 }
@@ -1131,27 +1132,22 @@ fn draw_validation_section(
         return;
     }
 
-    // Sort checks by severity: FAIL -> WARN -> PASS
-    let mut sorted: Vec<&CheckResult> = rep.checks.iter().collect();
-    sorted.sort_by_key(|c| match c.status {
-        CheckStatus::Fail => 0,
-        CheckStatus::Warn => 1,
-        CheckStatus::Pass => 2,
-    });
-
+    // Render checks grouped by severity (FAIL -> WARN -> PASS) with zero heap allocation
     let mut rendered_pass_divider = false;
-    for check in sorted {
-        match check.status {
-            CheckStatus::Fail | CheckStatus::Warn => {
-                draw_issue_card(ui, check, asset, settings);
-                ui.add_space(5.0);
-            }
-            CheckStatus::Pass => {
-                if !rendered_pass_divider && (fail_count > 0 || warn_count > 0) {
-                    ui.add_space(2.0);
-                    rendered_pass_divider = true;
+    for target_status in [CheckStatus::Fail, CheckStatus::Warn, CheckStatus::Pass] {
+        for check in rep.checks.iter().filter(|c| c.status == target_status) {
+            match check.status {
+                CheckStatus::Fail | CheckStatus::Warn => {
+                    draw_issue_card(ui, check, asset, settings);
+                    ui.add_space(5.0);
                 }
-                draw_compact_pass_row(ui, check);
+                CheckStatus::Pass => {
+                    if !rendered_pass_divider && (fail_count > 0 || warn_count > 0) {
+                        ui.add_space(2.0);
+                        rendered_pass_divider = true;
+                    }
+                    draw_compact_pass_row(ui, check);
+                }
             }
         }
     }
@@ -1257,16 +1253,16 @@ fn draw_issue_card(
 
             if let Some(detail) = &check.detail {
                 if detail.len() > 110 && detail.contains("; ") {
-                    let items: Vec<&str> = detail.split("; ").collect();
+                    let count = detail.split("; ").count();
                     egui::CollapsingHeader::new(
-                        RichText::new(format!("Details ({})", items.len()))
+                        RichText::new(format!("Details ({count})"))
                             .small()
                             .color(Color32::from_rgb(154, 166, 184)),
                     )
                     .id_salt(format!("detail_{}", check.id))
                     .default_open(false)
                     .show(ui, |ui| {
-                        for item in items {
+                        for item in detail.split("; ") {
                             ui.label(
                                 RichText::new(format!("• {item}"))
                                     .small()

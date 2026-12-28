@@ -6,6 +6,7 @@ license-file.workspace = true
 description = "Core .glb/.gltf parser, geometry metrics, and game-asset validator for meshwatch"
 
 [dependencies]
+bytemuck.workspace = true
 glam.workspace = true
 gltf.workspace = true
 serde.workspace = true

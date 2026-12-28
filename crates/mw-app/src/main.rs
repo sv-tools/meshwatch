@@ -25,8 +25,8 @@ use crate::report_card::{
 use crate::watcher::HotReloader;
 use glam::Vec3;
 use mw_core::{
-    LoadedAsset, ResolvedPreset, TextureUsage, ValidationPreset, ValidationReport,
-    attach_external_texture, export_glb, export_obj, export_ply, export_stl,
+    AnimationScratch, LoadedAsset, ResolvedPreset, TextureUsage, ValidationPreset,
+    ValidationReport, attach_external_texture, export_glb, export_obj, export_ply, export_stl,
     infer_texture_usage_from_path, load_asset, resolve_preset_for_asset, validate_asset,
 };
 use serde_json::{Value, json};
@@ -52,6 +52,7 @@ struct AssetTab {
     camera: OrbitCamera,
     settings: ViewSettings,
     anim_playback: AnimationPlayback,
+    anim_scratch: AnimationScratch,
 }
 
 struct App {
@@ -274,6 +275,7 @@ impl App {
                     camera,
                     settings: ViewSettings::default(),
                     anim_playback: AnimationPlayback::default(),
+                    anim_scratch: AnimationScratch::default(),
                 });
                 self.active_tab_id = Some(tab_id);
                 self.watch_tab(tab_id);
@@ -926,9 +928,7 @@ impl App {
             let active_tab = active_id.and_then(|id| self.tabs.iter().find(|t| t.id == id));
             let compare_tab = compare_id.and_then(|id| self.tabs.iter().find(|t| t.id == id));
             let mut anim_copy = active_tab.map(|t| t.anim_playback.clone());
-            let mut preset_copy = active_tab
-                .map(|t| t.preset.clone())
-                .unwrap_or_else(|| self.preset.clone());
+            let preset_ref = active_tab.map(|t| &t.preset).unwrap_or(&self.preset);
             let preset_info = PresetSourceInfo {
                 source_path: active_tab.and_then(|t| t.preset_source.as_deref()),
                 matched_override: active_tab.and_then(|t| t.matched_override.as_deref()),
@@ -942,7 +942,7 @@ impl App {
                     &tab_infos,
                     compare_id,
                     &mut settings_copy,
-                    &mut preset_copy,
+                    preset_ref,
                     preset_info,
                     active_tab.map(|t| &t.asset),
                     compare_tab.map(|t| &t.asset),
@@ -1067,16 +1067,20 @@ impl App {
     }
 
     fn apply_animation_frame(&mut self, tab_id: u64) {
-        let animated_verts = self.tabs.iter().find(|t| t.id == tab_id).and_then(|t| {
-            let anim = t.asset.animation.as_ref()?;
-            Some(anim.compute_animated_vertices(
-                t.anim_playback.clip_index,
-                t.anim_playback.time,
-                &t.asset.primitives,
-            ))
-        });
-        if let (Some(verts), Some(renderer)) = (animated_verts, self.renderer.as_mut()) {
-            renderer.update_animated_geometry(tab_id, &verts);
+        let Some(tab) = self.tabs.iter_mut().find(|t| t.id == tab_id) else {
+            return;
+        };
+        let Some(anim) = tab.asset.animation.as_ref() else {
+            return;
+        };
+        anim.compute_animated_vertices_into(
+            tab.anim_playback.clip_index,
+            tab.anim_playback.time,
+            &tab.asset.primitives,
+            &mut tab.anim_scratch,
+        );
+        if let Some(renderer) = self.renderer.as_mut() {
+            renderer.update_animated_geometry(tab_id, &tab.anim_scratch.output_vertices);
         }
     }
 
@@ -1103,14 +1107,12 @@ impl App {
             keep_animating = true;
         }
 
-        // Advance active (and optional comparison) glTF animation playback
-        let mut animated_tabs_to_upload = Vec::new();
-        let visible_ids: Vec<u64> = [self.active_tab_id, self.effective_compare_tab_id()]
-            .into_iter()
-            .flatten()
-            .collect();
+        // Advance active (and optional comparison) glTF animation playback with zero heap allocs
+        let visible_ids = [self.active_tab_id, self.effective_compare_tab_id()];
+        let mut animated_tabs_to_upload: [Option<u64>; 2] = [None; 2];
+        let mut upload_count = 0usize;
         for tab in &mut self.tabs {
-            if !visible_ids.contains(&tab.id) {
+            if visible_ids[0] != Some(tab.id) && visible_ids[1] != Some(tab.id) {
                 continue;
             }
             if let Some(anim) = &tab.asset.animation
@@ -1129,13 +1131,16 @@ impl App {
                         }
                     }
                 }
-                animated_tabs_to_upload.push(tab.id);
+                if upload_count < animated_tabs_to_upload.len() {
+                    animated_tabs_to_upload[upload_count] = Some(tab.id);
+                    upload_count += 1;
+                }
                 if tab.anim_playback.playing {
                     keep_animating = true;
                 }
             }
         }
-        for tid in animated_tabs_to_upload {
+        for tid in animated_tabs_to_upload.into_iter().flatten() {
             self.apply_animation_frame(tid);
         }
 
@@ -1150,10 +1155,9 @@ impl App {
         let compare_id = self.effective_compare_tab_id();
         let mut settings_copy = self.active_settings();
         let mut anim_pb_copy = self.active_tab().map(|t| t.anim_playback.clone());
-        let mut preset_copy = self.active_preset().clone();
         let mut hud_actions = None;
 
-        let full_output = {
+        let mut full_output = {
             let tab_infos: Vec<TabInfo<'_>> = self
                 .tabs
                 .iter()
@@ -1166,6 +1170,7 @@ impl App {
                 .collect();
             let active_tab = active_id.and_then(|id| self.tabs.iter().find(|t| t.id == id));
             let compare_tab = compare_id.and_then(|id| self.tabs.iter().find(|t| t.id == id));
+            let preset_ref = active_tab.map(|t| &t.preset).unwrap_or(&self.preset);
             let preset_info = PresetSourceInfo {
                 source_path: active_tab.and_then(|t| t.preset_source.as_deref()),
                 matched_override: active_tab.and_then(|t| t.matched_override.as_deref()),
@@ -1179,7 +1184,7 @@ impl App {
                     &tab_infos,
                     compare_id,
                     &mut settings_copy,
-                    &mut preset_copy,
+                    preset_ref,
                     preset_info,
                     active_tab.map(|t| &t.asset),
                     compare_tab.map(|t| &t.asset),
@@ -1190,7 +1195,8 @@ impl App {
         };
 
         if let Some(egui_state) = self.egui_state.as_mut() {
-            egui_state.handle_platform_output(&window, full_output.platform_output.clone());
+            let platform_output = std::mem::take(&mut full_output.platform_output);
+            egui_state.handle_platform_output(&window, platform_output);
         }
 
         // Persist any HUD toggle updates back into the active tab
@@ -1267,14 +1273,14 @@ impl App {
             if actions.reset_preset {
                 self.reset_active_tab_preset();
                 needs_extra_redraw = true;
-            } else if actions.revalidate {
+            } else if let Some(new_preset) = actions.updated_preset {
                 if let Some(id) = self.active_tab_id
                     && let Some(tab) = self.tabs.iter_mut().find(|t| t.id == id)
                 {
-                    tab.preset = preset_copy;
+                    tab.preset = new_preset;
                     tab.preset_customized = true;
                 } else {
-                    self.preset = preset_copy;
+                    self.preset = new_preset;
                 }
                 self.revalidate_active_tab();
                 needs_extra_redraw = true;

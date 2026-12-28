@@ -1,8 +1,9 @@
 use crate::asset::{LoadedAsset, TextureData};
 use glam::Vec3;
-use image::{ImageFormat, RgbaImage};
+use image::{ImageBuffer, ImageFormat, Rgba};
 use serde_json::{Value, json};
-use std::io::{Cursor, Write};
+use std::fs::File;
+use std::io::{BufWriter, Cursor, Write};
 use std::path::{Path, PathBuf};
 use thiserror::Error;
 
@@ -71,76 +72,129 @@ pub fn encode_glb_bytes(asset: &LoadedAsset) -> Result<Vec<u8>, ExportError> {
         return Err(ExportError::EmptyAsset);
     }
 
-    let mut bin = Vec::<u8>::new();
+    let est_geo_bytes: usize = asset
+        .primitives
+        .iter()
+        .map(|p| p.vertices.len() * 48 + p.indices.len() * 4 + 32)
+        .sum();
+    let mut bin = Vec::<u8>::with_capacity(est_geo_bytes);
     let mut buffer_views = Vec::<Value>::new();
     let mut accessors = Vec::<Value>::new();
 
-    let mut push_view = |data: &[u8], target: Option<u32>| -> usize {
-        while !bin.len().is_multiple_of(4) {
-            bin.push(0);
+    const ARRAY_BUFFER: u32 = 34962;
+    const ELEMENT_ARRAY_BUFFER: u32 = 34963;
+
+    let align_bin = |bin: &mut Vec<u8>| {
+        let rem = bin.len() & 3;
+        if rem != 0 {
+            bin.resize(bin.len() + (4 - rem), 0);
         }
-        let offset = bin.len();
-        bin.extend_from_slice(data);
-        let mut view = json!({
-            "buffer": 0,
-            "byteOffset": offset,
-            "byteLength": data.len(),
-        });
-        if let Some(t) = target {
-            view["target"] = json!(t);
-        }
-        let idx = buffer_views.len();
-        buffer_views.push(view);
-        idx
     };
 
-    // Pack mesh primitives
+    let push_view_meta =
+        |buffer_views: &mut Vec<Value>, offset: usize, len: usize, target: Option<u32>| -> usize {
+            let mut view = json!({
+                "buffer": 0,
+                "byteOffset": offset,
+                "byteLength": len,
+            });
+            if let Some(t) = target {
+                view["target"] = json!(t);
+            }
+            let idx = buffer_views.len();
+            buffer_views.push(view);
+            idx
+        };
+
+    // Pack mesh primitives directly into `bin` without intermediate attribute Vecs
     let mut gltf_primitives = Vec::with_capacity(asset.primitives.len());
     for prim in &asset.primitives {
         if prim.vertices.is_empty() || prim.indices.is_empty() {
             continue;
         }
 
-        let mut pos_bytes = Vec::with_capacity(prim.vertices.len() * 12);
-        let mut nrm_bytes = Vec::with_capacity(prim.vertices.len() * 12);
-        let mut tan_bytes = Vec::with_capacity(prim.vertices.len() * 16);
-        let mut uv_bytes = Vec::with_capacity(prim.vertices.len() * 8);
-
         let mut min_p = [f32::INFINITY; 3];
         let mut max_p = [f32::NEG_INFINITY; 3];
 
+        // POSITION
+        align_bin(&mut bin);
+        let pos_off = bin.len();
         for v in &prim.vertices {
             for axis in 0..3 {
                 min_p[axis] = min_p[axis].min(v.position[axis]);
                 max_p[axis] = max_p[axis].max(v.position[axis]);
             }
             for f in v.position {
-                pos_bytes.extend_from_slice(&f.to_le_bytes());
+                bin.extend_from_slice(&f.to_le_bytes());
             }
+        }
+        let bv_pos = push_view_meta(
+            &mut buffer_views,
+            pos_off,
+            bin.len() - pos_off,
+            Some(ARRAY_BUFFER),
+        );
+
+        // NORMAL
+        align_bin(&mut bin);
+        let nrm_off = bin.len();
+        for v in &prim.vertices {
             for f in v.normal {
-                nrm_bytes.extend_from_slice(&f.to_le_bytes());
+                bin.extend_from_slice(&f.to_le_bytes());
             }
+        }
+        let bv_nrm = push_view_meta(
+            &mut buffer_views,
+            nrm_off,
+            bin.len() - nrm_off,
+            Some(ARRAY_BUFFER),
+        );
+
+        // TANGENT
+        align_bin(&mut bin);
+        let tan_off = bin.len();
+        for v in &prim.vertices {
             for f in v.tangent {
-                tan_bytes.extend_from_slice(&f.to_le_bytes());
+                bin.extend_from_slice(&f.to_le_bytes());
             }
+        }
+        let bv_tan = push_view_meta(
+            &mut buffer_views,
+            tan_off,
+            bin.len() - tan_off,
+            Some(ARRAY_BUFFER),
+        );
+
+        // TEXCOORD_0
+        align_bin(&mut bin);
+        let uv_off = bin.len();
+        for v in &prim.vertices {
             for f in v.uv {
-                uv_bytes.extend_from_slice(&f.to_le_bytes());
+                bin.extend_from_slice(&f.to_le_bytes());
             }
         }
+        let bv_uv = push_view_meta(
+            &mut buffer_views,
+            uv_off,
+            bin.len() - uv_off,
+            Some(ARRAY_BUFFER),
+        );
 
-        let mut idx_bytes = Vec::with_capacity(prim.indices.len() * 4);
+        // INDICES
+        align_bin(&mut bin);
+        let idx_off = bin.len();
+        #[cfg(target_endian = "little")]
+        bin.extend_from_slice(bytemuck::cast_slice(&prim.indices));
+        #[cfg(not(target_endian = "little"))]
         for &i in &prim.indices {
-            idx_bytes.extend_from_slice(&i.to_le_bytes());
+            bin.extend_from_slice(&i.to_le_bytes());
         }
-
-        const ARRAY_BUFFER: u32 = 34962;
-        const ELEMENT_ARRAY_BUFFER: u32 = 34963;
-
-        let bv_pos = push_view(&pos_bytes, Some(ARRAY_BUFFER));
-        let bv_nrm = push_view(&nrm_bytes, Some(ARRAY_BUFFER));
-        let bv_tan = push_view(&tan_bytes, Some(ARRAY_BUFFER));
-        let bv_uv = push_view(&uv_bytes, Some(ARRAY_BUFFER));
-        let bv_idx = push_view(&idx_bytes, Some(ELEMENT_ARRAY_BUFFER));
+        let bv_idx = push_view_meta(
+            &mut buffer_views,
+            idx_off,
+            bin.len() - idx_off,
+            Some(ELEMENT_ARRAY_BUFFER),
+        );
 
         let vcount = prim.vertices.len();
         let icount = prim.indices.len();
@@ -204,12 +258,14 @@ pub fn encode_glb_bytes(asset: &LoadedAsset) -> Result<Vec<u8>, ExportError> {
         return Err(ExportError::EmptyAsset);
     }
 
-    // Embed all loaded textures as PNG bufferViews
+    // Embed all loaded textures as PNG bufferViews (zero-copy borrow of tex.rgba8)
     let mut gltf_images = Vec::with_capacity(asset.textures.len());
     let mut gltf_textures = Vec::with_capacity(asset.textures.len());
     for tex in &asset.textures {
-        let png_bytes = encode_texture_png(tex)?;
-        let bv = push_view(&png_bytes, None);
+        align_bin(&mut bin);
+        let tex_off = bin.len();
+        encode_texture_png_into(tex, &mut bin)?;
+        let bv = push_view_meta(&mut buffer_views, tex_off, bin.len() - tex_off, None);
         let img_idx = gltf_images.len();
         let mut img_obj = json!({
             "bufferView": bv,
@@ -267,9 +323,7 @@ pub fn encode_glb_bytes(asset: &LoadedAsset) -> Result<Vec<u8>, ExportError> {
         gltf_materials.push(mat_obj);
     }
 
-    while !bin.len().is_multiple_of(4) {
-        bin.push(0);
-    }
+    align_bin(&mut bin);
 
     let mut root = json!({
         "asset": {
@@ -332,79 +386,97 @@ pub fn export_obj(asset: &LoadedAsset, path: impl AsRef<Path>) -> Result<(), Exp
         .unwrap_or("mesh");
     let out_dir = obj_path.parent().unwrap_or_else(|| Path::new("."));
 
+    // Precompute sanitized material names once
+    let safe_mat_names: Vec<String> = asset
+        .materials
+        .iter()
+        .enumerate()
+        .map(|(idx, mat)| sanitize_obj_name(&mat.name, idx))
+        .collect();
+
     // Write companion .mtl (and any referenced base-color textures as PNGs)
-    let mut mtl = String::from("# Exported by meshwatch\n");
-    for (idx, mat) in asset.materials.iter().enumerate() {
-        let safe_name = sanitize_obj_name(&mat.name, idx);
-        let c = mat.base_color_factor;
-        mtl.push_str(&format!("\nnewmtl {safe_name}\n"));
-        mtl.push_str(&format!("Kd {:.5} {:.5} {:.5}\n", c[0], c[1], c[2]));
-        mtl.push_str(&format!("d {:.5}\n", c[3]));
-        if mat.emissive_factor != [0.0, 0.0, 0.0] {
-            let e = mat.emissive_factor;
-            mtl.push_str(&format!("Ke {:.5} {:.5} {:.5}\n", e[0], e[1], e[2]));
-        }
-        if let Some(tex_idx) = mat.base_color_texture
-            && let Some(tex) = asset.textures.get(tex_idx)
-        {
-            let tex_file = format!("{base_stem}_{safe_name}_albedo.png");
-            let png_bytes = encode_texture_png(tex)?;
-            write_file_bytes(&out_dir.join(&tex_file), &png_bytes)?;
-            mtl.push_str(&format!("map_Kd {tex_file}\n"));
-        }
-    }
     if !asset.materials.is_empty() {
-        write_file_bytes(&mtl_path, mtl.as_bytes())?;
+        let mut mtl_out = create_buffered_file(&mtl_path)?;
+        let map_io = |source| ExportError::Io {
+            path: mtl_path.clone(),
+            source,
+        };
+        writeln!(mtl_out, "# Exported by meshwatch").map_err(map_io)?;
+        for (idx, mat) in asset.materials.iter().enumerate() {
+            let safe_name = &safe_mat_names[idx];
+            let c = mat.base_color_factor;
+            writeln!(mtl_out, "\nnewmtl {safe_name}").map_err(map_io)?;
+            writeln!(mtl_out, "Kd {:.5} {:.5} {:.5}", c[0], c[1], c[2]).map_err(map_io)?;
+            writeln!(mtl_out, "d {:.5}", c[3]).map_err(map_io)?;
+            if mat.emissive_factor != [0.0, 0.0, 0.0] {
+                let e = mat.emissive_factor;
+                writeln!(mtl_out, "Ke {:.5} {:.5} {:.5}", e[0], e[1], e[2]).map_err(map_io)?;
+            }
+            if let Some(tex_idx) = mat.base_color_texture
+                && let Some(tex) = asset.textures.get(tex_idx)
+            {
+                let tex_file = format!("{base_stem}_{safe_name}_albedo.png");
+                let mut png_bytes = Vec::new();
+                encode_texture_png_into(tex, &mut png_bytes)?;
+                write_file_bytes(&out_dir.join(&tex_file), &png_bytes)?;
+                writeln!(mtl_out, "map_Kd {tex_file}").map_err(map_io)?;
+            }
+        }
+        mtl_out.flush().map_err(map_io)?;
     }
 
-    let mut obj = String::from("# Exported by meshwatch\n");
+    let mut obj_out = create_buffered_file(obj_path)?;
+    let map_io = |source| ExportError::Io {
+        path: obj_path.to_path_buf(),
+        source,
+    };
+    writeln!(obj_out, "# Exported by meshwatch").map_err(map_io)?;
     if !asset.materials.is_empty() {
-        obj.push_str(&format!("mtllib {mtl_filename}\n"));
+        writeln!(obj_out, "mtllib {mtl_filename}").map_err(map_io)?;
     }
 
     let mut vertex_offset = 1usize;
     for (prim_idx, prim) in asset.primitives.iter().enumerate() {
-        obj.push_str(&format!(
-            "\ng {}\n",
-            sanitize_obj_name(&prim.name, prim_idx)
-        ));
+        let safe_prim = sanitize_obj_name(&prim.name, prim_idx);
+        writeln!(obj_out, "\ng {safe_prim}").map_err(map_io)?;
         if let Some(mat_idx) = prim.material_index
-            && let Some(mat) = asset.materials.get(mat_idx)
+            && let Some(mat_name) = safe_mat_names.get(mat_idx)
         {
-            obj.push_str(&format!(
-                "usemtl {}\n",
-                sanitize_obj_name(&mat.name, mat_idx)
-            ));
+            writeln!(obj_out, "usemtl {mat_name}").map_err(map_io)?;
         }
 
         for v in &prim.vertices {
-            obj.push_str(&format!(
-                "v {:.6} {:.6} {:.6}\n",
+            writeln!(
+                obj_out,
+                "v {:.6} {:.6} {:.6}",
                 v.position[0], v.position[1], v.position[2]
-            ));
+            )
+            .map_err(map_io)?;
         }
         for v in &prim.vertices {
             // OBJ uses bottom-left UV origin while glTF uses top-left
-            obj.push_str(&format!("vt {:.6} {:.6}\n", v.uv[0], 1.0 - v.uv[1]));
+            writeln!(obj_out, "vt {:.6} {:.6}", v.uv[0], 1.0 - v.uv[1]).map_err(map_io)?;
         }
         for v in &prim.vertices {
-            obj.push_str(&format!(
-                "vn {:.6} {:.6} {:.6}\n",
+            writeln!(
+                obj_out,
+                "vn {:.6} {:.6} {:.6}",
                 v.normal[0], v.normal[1], v.normal[2]
-            ));
+            )
+            .map_err(map_io)?;
         }
 
         for tri in prim.indices.as_chunks::<3>().0 {
             let a = vertex_offset + tri[0] as usize;
             let b = vertex_offset + tri[1] as usize;
             let c = vertex_offset + tri[2] as usize;
-            obj.push_str(&format!("f {a}/{a}/{a} {b}/{b}/{b} {c}/{c}/{c}\n"));
+            writeln!(obj_out, "f {a}/{a}/{a} {b}/{b}/{b} {c}/{c}/{c}").map_err(map_io)?;
         }
 
         vertex_offset += prim.vertices.len();
     }
 
-    write_file_bytes(obj_path, obj.as_bytes())
+    obj_out.flush().map_err(map_io)
 }
 
 /// Exports the asset's triangles to a binary STL file (meters scale).
@@ -414,14 +486,22 @@ pub fn export_stl(asset: &LoadedAsset, path: impl AsRef<Path>) -> Result<(), Exp
         return Err(ExportError::EmptyAsset);
     }
 
-    let mut out = Vec::with_capacity(84 + tri_count * 50);
+    let path = path.as_ref();
+    let mut out = create_buffered_file(path)?;
+    let map_io = |source| ExportError::Io {
+        path: path.to_path_buf(),
+        source,
+    };
+
     let mut header = [0u8; 80];
     let title = b"Exported by meshwatch (meters, Y-up)";
     let copy_len = title.len().min(80);
     header[..copy_len].copy_from_slice(&title[..copy_len]);
-    out.extend_from_slice(&header);
-    out.extend_from_slice(&(tri_count as u32).to_le_bytes());
+    out.write_all(&header).map_err(map_io)?;
+    out.write_all(&(tri_count as u32).to_le_bytes())
+        .map_err(map_io)?;
 
+    let mut rec = [0u8; 50];
     for prim in &asset.primitives {
         for tri in prim.indices.as_chunks::<3>().0 {
             let Some(v0) = prim.vertices.get(tri[0] as usize) else {
@@ -438,16 +518,20 @@ pub fn export_stl(asset: &LoadedAsset, path: impl AsRef<Path>) -> Result<(), Exp
             let p2 = Vec3::from_array(v2.position);
             let normal = (p1 - p0).cross(p2 - p0).normalize_or_zero();
 
+            let mut off = 0;
             for vec in [normal, p0, p1, p2] {
                 for f in vec.to_array() {
-                    out.extend_from_slice(&f.to_le_bytes());
+                    rec[off..off + 4].copy_from_slice(&f.to_le_bytes());
+                    off += 4;
                 }
             }
-            out.extend_from_slice(&0u16.to_le_bytes());
+            rec[48] = 0;
+            rec[49] = 0;
+            out.write_all(&rec).map_err(map_io)?;
         }
     }
 
-    write_file_bytes(path.as_ref(), &out)
+    out.flush().map_err(map_io)
 }
 
 /// Exports the asset to binary little-endian PLY (`.ply`) with positions, normals, and UVs.
@@ -458,26 +542,37 @@ pub fn export_ply(asset: &LoadedAsset, path: impl AsRef<Path>) -> Result<(), Exp
         return Err(ExportError::EmptyAsset);
     }
 
-    let mut out = Vec::with_capacity(256 + vert_count * 32 + tri_count * 13);
-    writeln!(out, "ply").ok();
-    writeln!(out, "format binary_little_endian 1.0").ok();
-    writeln!(out, "comment Exported by meshwatch").ok();
-    writeln!(out, "element vertex {vert_count}").ok();
-    writeln!(out, "property float x").ok();
-    writeln!(out, "property float y").ok();
-    writeln!(out, "property float z").ok();
-    writeln!(out, "property float nx").ok();
-    writeln!(out, "property float ny").ok();
-    writeln!(out, "property float nz").ok();
-    writeln!(out, "property float s").ok();
-    writeln!(out, "property float t").ok();
-    writeln!(out, "element face {tri_count}").ok();
-    writeln!(out, "property list uchar uint vertex_indices").ok();
-    writeln!(out, "end_header").ok();
+    let path = path.as_ref();
+    let mut out = create_buffered_file(path)?;
+    let map_io = |source| ExportError::Io {
+        path: path.to_path_buf(),
+        source,
+    };
 
+    write!(
+        out,
+        "ply\n\
+         format binary_little_endian 1.0\n\
+         comment Exported by meshwatch\n\
+         element vertex {vert_count}\n\
+         property float x\n\
+         property float y\n\
+         property float z\n\
+         property float nx\n\
+         property float ny\n\
+         property float nz\n\
+         property float s\n\
+         property float t\n\
+         element face {tri_count}\n\
+         property list uchar uint vertex_indices\n\
+         end_header\n"
+    )
+    .map_err(map_io)?;
+
+    let mut vbuf = [0u8; 32];
     for prim in &asset.primitives {
         for v in &prim.vertices {
-            for f in [
+            let fields = [
                 v.position[0],
                 v.position[1],
                 v.position[2],
@@ -486,37 +581,44 @@ pub fn export_ply(asset: &LoadedAsset, path: impl AsRef<Path>) -> Result<(), Exp
                 v.normal[2],
                 v.uv[0],
                 v.uv[1],
-            ] {
-                out.extend_from_slice(&f.to_le_bytes());
+            ];
+            for (i, f) in fields.into_iter().enumerate() {
+                vbuf[i * 4..i * 4 + 4].copy_from_slice(&f.to_le_bytes());
             }
+            out.write_all(&vbuf).map_err(map_io)?;
         }
     }
 
+    let mut fbuf = [0u8; 13];
+    fbuf[0] = 3u8;
     let mut base = 0u32;
     for prim in &asset.primitives {
         for tri in prim.indices.as_chunks::<3>().0 {
-            out.push(3u8);
-            out.extend_from_slice(&(base + tri[0]).to_le_bytes());
-            out.extend_from_slice(&(base + tri[1]).to_le_bytes());
-            out.extend_from_slice(&(base + tri[2]).to_le_bytes());
+            fbuf[1..5].copy_from_slice(&(base + tri[0]).to_le_bytes());
+            fbuf[5..9].copy_from_slice(&(base + tri[1]).to_le_bytes());
+            fbuf[9..13].copy_from_slice(&(base + tri[2]).to_le_bytes());
+            out.write_all(&fbuf).map_err(map_io)?;
         }
         base += prim.vertices.len() as u32;
     }
 
-    write_file_bytes(path.as_ref(), &out)
+    out.flush().map_err(map_io)
 }
 
-fn encode_texture_png(tex: &TextureData) -> Result<Vec<u8>, ExportError> {
-    let img = RgbaImage::from_raw(tex.width, tex.height, tex.rgba8.clone()).ok_or_else(|| {
-        ExportError::Image(image::ImageError::Parameter(
-            image::error::ParameterError::from_kind(
-                image::error::ParameterErrorKind::DimensionMismatch,
-            ),
-        ))
-    })?;
-    let mut buf = Vec::new();
-    img.write_to(&mut Cursor::new(&mut buf), ImageFormat::Png)?;
-    Ok(buf)
+/// Zero-copy PNG encoder borrowing `tex.rgba8` directly without cloning the pixel buffer.
+fn encode_texture_png_into(tex: &TextureData, dest: &mut Vec<u8>) -> Result<(), ExportError> {
+    let img = ImageBuffer::<Rgba<u8>, &[u8]>::from_raw(tex.width, tex.height, tex.rgba8.as_slice())
+        .ok_or_else(|| {
+            ExportError::Image(image::ImageError::Parameter(
+                image::error::ParameterError::from_kind(
+                    image::error::ParameterErrorKind::DimensionMismatch,
+                ),
+            ))
+        })?;
+    let mut cursor = Cursor::new(dest);
+    cursor.set_position(cursor.get_ref().len() as u64);
+    img.write_to(&mut cursor, ImageFormat::Png)?;
+    Ok(())
 }
 
 fn sanitize_obj_name(raw: &str, fallback_idx: usize) -> String {
@@ -535,6 +637,22 @@ fn sanitize_obj_name(raw: &str, fallback_idx: usize) -> String {
     } else {
         cleaned
     }
+}
+
+fn create_buffered_file(path: &Path) -> Result<BufWriter<File>, ExportError> {
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent).map_err(|source| ExportError::Io {
+            path: parent.to_path_buf(),
+            source,
+        })?;
+    }
+    let file = File::create(path).map_err(|source| ExportError::Io {
+        path: path.to_path_buf(),
+        source,
+    })?;
+    Ok(BufWriter::with_capacity(64 * 1024, file))
 }
 
 fn write_file_bytes(path: &Path, data: &[u8]) -> Result<(), ExportError> {

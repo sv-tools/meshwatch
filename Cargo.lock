@@ -1493,6 +1493,7 @@ dependencies = [
 name = "mw-core"
 version = "0.2.0"
 dependencies = [
+ "bytemuck",
  "glam",
  "gltf",
  "image",
