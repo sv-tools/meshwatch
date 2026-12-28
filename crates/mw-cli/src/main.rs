@@ -1,8 +1,11 @@
 use clap::{Parser, Subcommand};
-use mw_core::{CheckStatus, ValidationPreset, export_asset, load_asset, validate_asset};
+use mw_core::{
+    CheckStatus, ResolvedPreset, ValidationPreset, export_asset, format_bytes, load_asset,
+    resolve_preset_for_asset, validate_asset,
+};
 use std::io::{self, BufRead, BufReader, IsTerminal, Read, Write};
 use std::net::TcpStream;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Command as ProcessCommand, ExitCode, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -21,10 +24,15 @@ struct Cli {
 
 #[derive(Debug, Subcommand)]
 enum Command {
-    /// Validate a .glb/.gltf asset against a budget & topology preset
+    /// Validate one or more .glb/.gltf assets or folders against a budget & topology preset
     Check {
-        /// Path to the .glb or .gltf asset
-        path: PathBuf,
+        /// One or more .glb/.gltf files or directories to validate
+        #[arg(required = true)]
+        paths: Vec<PathBuf>,
+
+        /// Recursively scan directories for .glb and .gltf files
+        #[arg(short = 'r', long)]
+        recursive: bool,
 
         /// Optional validation preset file (.toml or .json)
         #[arg(long)]
@@ -102,7 +110,8 @@ fn main() -> ExitCode {
 
     match cli.command {
         Command::Check {
-            path,
+            paths,
+            recursive,
             preset,
             budget,
             warn_budget,
@@ -112,7 +121,8 @@ fn main() -> ExitCode {
             strict,
             json,
         } => run_check(
-            path,
+            paths,
+            recursive,
             preset,
             budget,
             warn_budget,
@@ -138,9 +148,64 @@ fn main() -> ExitCode {
     }
 }
 
+#[derive(Debug, Clone, Copy)]
+struct CliRuleOverrides {
+    budget: Option<usize>,
+    warn_budget: Option<usize>,
+    max_materials: Option<usize>,
+    max_texture_res: Option<u32>,
+    allow_open_edges: bool,
+}
+
+impl CliRuleOverrides {
+    fn apply(self, preset: &mut ValidationPreset) {
+        if let Some(max_tris) = self.budget {
+            preset.geometry.max_triangles = max_tris;
+            if preset.geometry.warn_triangles > max_tris {
+                preset.geometry.warn_triangles = max_tris;
+            }
+        }
+        if let Some(warn_tris) = self.warn_budget {
+            preset.geometry.warn_triangles = warn_tris;
+        }
+        if let Some(max_mats) = self.max_materials {
+            preset.materials.max_materials = max_mats;
+        }
+        if let Some(max_res) = self.max_texture_res {
+            preset.textures.max_resolution = max_res;
+        }
+        if self.allow_open_edges {
+            preset.topology.require_watertight = false;
+        }
+    }
+}
+
+fn resolve_effective_preset(
+    asset_path: &Path,
+    explicit_preset: Option<&ValidationPreset>,
+    overrides: CliRuleOverrides,
+) -> Result<ResolvedPreset, String> {
+    let mut resolved = match explicit_preset {
+        Some(p) => ResolvedPreset {
+            preset: p.clone(),
+            source_path: None,
+            matched_overrides: Vec::new(),
+        },
+        None => resolve_preset_for_asset(asset_path).map_err(|err| {
+            format!(
+                "failed to load .meshwatch.toml for {}: {err}",
+                asset_path.display()
+            )
+        })?,
+    };
+    overrides.apply(&mut resolved.preset);
+    Ok(resolved)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn run_check(
-    path: PathBuf,
+    paths: Vec<PathBuf>,
+    recursive: bool,
     preset_path: Option<PathBuf>,
     budget: Option<usize>,
     warn_budget: Option<usize>,
@@ -150,37 +215,62 @@ fn run_check(
     strict: bool,
     json: bool,
 ) -> ExitCode {
-    let mut preset = match preset_path {
+    let explicit_preset = match preset_path {
         Some(p) => match ValidationPreset::from_file(&p) {
-            Ok(loaded) => loaded,
+            Ok(loaded) => Some(loaded),
             Err(err) => {
                 eprintln!("error: failed to load preset {}: {err}", p.display());
                 return ExitCode::from(2);
             }
         },
-        None => ValidationPreset::default(),
+        None => None,
     };
 
-    if let Some(max_tris) = budget {
-        preset.geometry.max_triangles = max_tris;
-        if preset.geometry.warn_triangles > max_tris {
-            preset.geometry.warn_triangles = max_tris;
-        }
-    }
-    if let Some(warn_tris) = warn_budget {
-        preset.geometry.warn_triangles = warn_tris;
-    }
-    if let Some(max_mats) = max_materials {
-        preset.materials.max_materials = max_mats;
-    }
-    if let Some(max_res) = max_texture_res {
-        preset.textures.max_resolution = max_res;
-    }
-    if allow_open_edges {
-        preset.topology.require_watertight = false;
+    let overrides = CliRuleOverrides {
+        budget,
+        warn_budget,
+        max_materials,
+        max_texture_res,
+        allow_open_edges,
+    };
+
+    let is_batch = paths.len() > 1 || paths.iter().any(|p| p.is_dir());
+    if !is_batch {
+        return run_check_single(&paths[0], explicit_preset.as_ref(), overrides, strict, json);
     }
 
-    let asset = match load_asset(&path) {
+    let files = match collect_asset_files(&paths, recursive) {
+        Ok(list) => list,
+        Err(err) => {
+            eprintln!("error: {err}");
+            return ExitCode::from(2);
+        }
+    };
+
+    if files.is_empty() {
+        eprintln!("error: no .glb or .gltf files found in the specified path(s)");
+        return ExitCode::from(2);
+    }
+
+    run_check_batch(&files, explicit_preset.as_ref(), overrides, strict, json)
+}
+
+fn run_check_single(
+    path: &Path,
+    explicit_preset: Option<&ValidationPreset>,
+    overrides: CliRuleOverrides,
+    strict: bool,
+    json: bool,
+) -> ExitCode {
+    let resolved = match resolve_effective_preset(path, explicit_preset, overrides) {
+        Ok(r) => r,
+        Err(err) => {
+            eprintln!("error: {err}");
+            return ExitCode::from(2);
+        }
+    };
+
+    let asset = match load_asset(path) {
         Ok(a) => a,
         Err(err) => {
             eprintln!("error: failed to load {}: {err}", path.display());
@@ -188,15 +278,21 @@ fn run_check(
         }
     };
 
-    let report = validate_asset(&asset, &preset);
+    let report = validate_asset(&asset, &resolved.preset);
 
     if json {
-        let payload = serde_json::json!({
+        let mut payload = serde_json::json!({
             "asset": asset.name,
             "path": path,
             "metrics": asset.metrics,
             "report": report,
         });
+        if let Some(src) = &resolved.source_path {
+            payload["preset_source"] = serde_json::json!(src);
+        }
+        if let Some(ov) = resolved.matched_override() {
+            payload["matched_override"] = serde_json::json!(ov);
+        }
         match serde_json::to_string_pretty(&payload) {
             Ok(s) => println!("{s}"),
             Err(err) => {
@@ -209,6 +305,13 @@ fn run_check(
         let size = asset.metrics.bounds.size();
         println!("meshwatch check: {}", path.display());
         println!("Preset:     {}", report.preset_name);
+        if let Some(src) = &resolved.source_path {
+            if let Some(ov) = resolved.matched_override() {
+                println!("Config:     {} (override: {ov})", src.display());
+            } else {
+                println!("Config:     {}", src.display());
+            }
+        }
         println!(
             "Geometry:   {} tris | {} verts ({} welded) | {} primitive(s)",
             asset.metrics.triangle_count,
@@ -221,11 +324,12 @@ fn run_check(
             size.x, size.y, size.z
         );
         println!(
-            "Materials:  {} | Textures: {} (max {}x{})",
+            "Materials:  {} | Textures: {} (max {}x{}) | Est. VRAM: {}",
             asset.metrics.material_count,
             asset.metrics.texture_count,
             asset.metrics.max_texture_width,
-            asset.metrics.max_texture_height
+            asset.metrics.max_texture_height,
+            format_bytes(asset.metrics.vram.total_vram_bytes)
         );
         println!();
 
@@ -252,6 +356,316 @@ fn run_check(
         ExitCode::from(1)
     } else {
         ExitCode::SUCCESS
+    }
+}
+
+fn collect_asset_files(inputs: &[PathBuf], recursive: bool) -> Result<Vec<PathBuf>, String> {
+    let mut out = Vec::new();
+    for input in inputs {
+        if input.is_dir() {
+            scan_dir_for_assets(input, recursive, &mut out)?;
+        } else if input.exists() {
+            out.push(input.clone());
+        } else {
+            return Err(format!("path does not exist: {}", input.display()));
+        }
+    }
+    out.sort();
+    out.dedup();
+    Ok(out)
+}
+
+fn scan_dir_for_assets(dir: &Path, recursive: bool, out: &mut Vec<PathBuf>) -> Result<(), String> {
+    let entries = std::fs::read_dir(dir)
+        .map_err(|e| format!("failed to read directory {}: {e}", dir.display()))?;
+
+    let mut subdirs = Vec::new();
+    for entry in entries {
+        let entry = entry.map_err(|e| format!("failed to read entry in {}: {e}", dir.display()))?;
+        let path = entry.path();
+        if path.is_dir() {
+            if recursive {
+                let name = path.file_name().and_then(|s| s.to_str()).unwrap_or("");
+                if !name.starts_with('.') {
+                    subdirs.push(path);
+                }
+            }
+        } else if is_gltf_path(&path) {
+            out.push(path);
+        }
+    }
+
+    subdirs.sort();
+    for sub in subdirs {
+        scan_dir_for_assets(&sub, true, out)?;
+    }
+    Ok(())
+}
+
+fn is_gltf_path(path: &Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("glb") || ext.eq_ignore_ascii_case("gltf"))
+}
+
+struct BatchRow {
+    path: PathBuf,
+    display_name: String,
+    status: CheckStatus,
+    tris: Option<usize>,
+    open_edges: Option<usize>,
+    max_tex: Option<(u32, u32)>,
+    summary: String,
+    json_entry: serde_json::Value,
+}
+
+fn run_check_batch(
+    files: &[PathBuf],
+    explicit_preset: Option<&ValidationPreset>,
+    overrides: CliRuleOverrides,
+    strict: bool,
+    json: bool,
+) -> ExitCode {
+    let mut rows = Vec::with_capacity(files.len());
+    let mut passed = 0usize;
+    let mut warned = 0usize;
+    let mut failed = 0usize;
+    let mut saw_project_config = false;
+
+    for file in files {
+        let display_name = file
+            .file_name()
+            .and_then(|s| s.to_str())
+            .map(str::to_string)
+            .unwrap_or_else(|| file.display().to_string());
+
+        let resolved = match resolve_effective_preset(file, explicit_preset, overrides) {
+            Ok(r) => {
+                if r.source_path.is_some() {
+                    saw_project_config = true;
+                }
+                r
+            }
+            Err(err) => {
+                failed += 1;
+                let json_entry = serde_json::json!({
+                    "asset": display_name,
+                    "path": file,
+                    "status": CheckStatus::Fail,
+                    "error": err,
+                });
+                rows.push(BatchRow {
+                    path: file.clone(),
+                    display_name,
+                    status: CheckStatus::Fail,
+                    tris: None,
+                    open_edges: None,
+                    max_tex: None,
+                    summary: err,
+                    json_entry,
+                });
+                continue;
+            }
+        };
+
+        match load_asset(file) {
+            Ok(asset) => {
+                let report = validate_asset(&asset, &resolved.preset);
+                match report.overall {
+                    CheckStatus::Pass => passed += 1,
+                    CheckStatus::Warn => warned += 1,
+                    CheckStatus::Fail => failed += 1,
+                }
+                let summary = summarize_batch_report(&report);
+                let mut json_entry = serde_json::json!({
+                    "asset": asset.name,
+                    "path": file,
+                    "preset": report.preset_name,
+                    "status": report.overall,
+                    "metrics": asset.metrics,
+                    "report": report,
+                });
+                if let Some(src) = &resolved.source_path {
+                    json_entry["preset_source"] = serde_json::json!(src);
+                }
+                if let Some(ov) = resolved.matched_override() {
+                    json_entry["matched_override"] = serde_json::json!(ov);
+                }
+                rows.push(BatchRow {
+                    path: file.clone(),
+                    display_name,
+                    status: report.overall,
+                    tris: Some(asset.metrics.triangle_count),
+                    open_edges: Some(asset.metrics.topology.open_edge_count),
+                    max_tex: Some((
+                        asset.metrics.max_texture_width,
+                        asset.metrics.max_texture_height,
+                    )),
+                    summary,
+                    json_entry,
+                });
+            }
+            Err(err) => {
+                failed += 1;
+                let msg = format!("load error: {err}");
+                let json_entry = serde_json::json!({
+                    "asset": display_name,
+                    "path": file,
+                    "status": CheckStatus::Fail,
+                    "error": err.to_string(),
+                });
+                rows.push(BatchRow {
+                    path: file.clone(),
+                    display_name,
+                    status: CheckStatus::Fail,
+                    tris: None,
+                    open_edges: None,
+                    max_tex: None,
+                    summary: msg,
+                    json_entry,
+                });
+            }
+        }
+    }
+
+    let preset_label = if let Some(p) = explicit_preset {
+        p.name.clone()
+    } else if saw_project_config {
+        "auto (.meshwatch.toml)".to_string()
+    } else {
+        ValidationPreset::default().name
+    };
+
+    if json {
+        let payload = serde_json::json!({
+            "preset": preset_label,
+            "total": rows.len(),
+            "passed": passed,
+            "warned": warned,
+            "failed": failed,
+            "results": rows.iter().map(|r| &r.json_entry).collect::<Vec<_>>(),
+        });
+        match serde_json::to_string_pretty(&payload) {
+            Ok(s) => println!("{s}"),
+            Err(err) => {
+                eprintln!("error: failed to serialize JSON: {err}");
+                return ExitCode::from(2);
+            }
+        }
+    } else {
+        let use_color = use_ansi_color();
+        // Disambiguate duplicate filenames by showing parent/name when needed
+        let mut name_counts = std::collections::HashMap::<&str, usize>::new();
+        for r in &rows {
+            *name_counts.entry(r.display_name.as_str()).or_insert(0) += 1;
+        }
+        let labels: Vec<String> = rows
+            .iter()
+            .map(|r| {
+                if name_counts
+                    .get(r.display_name.as_str())
+                    .copied()
+                    .unwrap_or(0)
+                    > 1
+                {
+                    r.path.display().to_string()
+                } else {
+                    r.display_name.clone()
+                }
+            })
+            .collect();
+        let file_col_w = labels
+            .iter()
+            .map(|s| s.len())
+            .max()
+            .unwrap_or(10)
+            .clamp(10, 42);
+
+        println!(
+            "meshwatch batch check — {} asset(s) (Preset: {preset_label})",
+            rows.len(),
+        );
+        println!();
+        println!(
+            "  {:<6}  {:<width$}  {:>8}  {:>6}  {:>9}  SUMMARY",
+            "STATUS",
+            "FILE",
+            "TRIS",
+            "OPEN",
+            "MAX TEX",
+            width = file_col_w
+        );
+        println!(
+            "  {:-<6}  {:-<width$}  {:->8}  {:->6}  {:->9}  {:-<28}",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            width = file_col_w
+        );
+
+        for (row, label) in rows.iter().zip(labels.iter()) {
+            let badge = format_badge(row.status, use_color);
+            let tris_str = row
+                .tris
+                .map(|v| v.to_string())
+                .unwrap_or_else(|| "-".to_string());
+            let open_str = row
+                .open_edges
+                .map(|v| v.to_string())
+                .unwrap_or_else(|| "-".to_string());
+            let tex_str = match row.max_tex {
+                Some((0, 0)) => "none".to_string(),
+                Some((w, h)) => format!("{w}x{h}"),
+                None => "-".to_string(),
+            };
+            let truncated = if label.len() > file_col_w {
+                format!("…{}", &label[label.len() - (file_col_w - 1)..])
+            } else {
+                label.clone()
+            };
+            let summary = &row.summary;
+            println!(
+                "  {badge}  {:<width$}  {:>8}  {:>6}  {:>9}  {summary}",
+                truncated,
+                tris_str,
+                open_str,
+                tex_str,
+                width = file_col_w
+            );
+        }
+
+        println!();
+        println!(
+            "Total: {} asset(s) — {} passed, {} warned, {} failed",
+            rows.len(),
+            passed,
+            warned,
+            failed
+        );
+    }
+
+    let any_failed = failed > 0 || (strict && warned > 0);
+    if any_failed {
+        ExitCode::from(1)
+    } else {
+        ExitCode::SUCCESS
+    }
+}
+
+fn summarize_batch_report(report: &mw_core::ValidationReport) -> String {
+    let issues: Vec<String> = report
+        .checks
+        .iter()
+        .filter(|c| c.status != CheckStatus::Pass)
+        .map(|c| format!("{}: {}", c.label, c.summary))
+        .collect();
+    if issues.is_empty() {
+        "All checks passed".to_string()
+    } else {
+        issues.join("; ")
     }
 }
 
@@ -316,6 +730,22 @@ fn run_inspect(path: PathBuf, json: bool) -> ExitCode {
         m.topology.non_manifold_edge_count,
         m.topology.degenerate_triangle_count
     );
+    println!(
+        "Est. VRAM:  {} (geometry {}, textures {})",
+        format_bytes(m.vram.total_vram_bytes),
+        format_bytes(m.vram.geometry_bytes),
+        format_bytes(m.vram.texture_bytes)
+    );
+    println!(
+        "Pivot:      floor Y {:+.3} m, XZ origin offset ({:+.2}, {:+.2}) m",
+        m.pivot.floor_offset_y, m.pivot.origin_offset_xz[0], m.pivot.origin_offset_xz[1]
+    );
+    if m.animation_count > 0 || m.joint_count > 0 {
+        println!(
+            "Animation:  {} clip(s), {} joint(s)",
+            m.animation_count, m.joint_count
+        );
+    }
 
     println!("\nMaterials ({}):", asset.materials.len());
     for mat in &asset.materials {
@@ -642,15 +1072,19 @@ fn fallback_tool_definitions() -> serde_json::Value {
         },
         {
             "name": "set_view",
-            "description": "Change render channel mode and visual overlays in the viewer.",
+            "description": "Change render channel mode, lighting/background presets, turntable spin, and visual overlays in the viewer.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "render_mode": { "type": "string", "enum": ["pbr_lit", "base_color", "normal", "metallic", "roughness", "emissive", "ao", "uvs", "clay", "backfaces"] },
+                    "render_mode": { "type": "string", "enum": ["pbr_lit", "base_color", "normal", "metallic", "roughness", "emissive", "ao", "uvs", "uv_checker", "clay", "backfaces"] },
                     "show_wireframe": { "type": "boolean" },
                     "show_grid": { "type": "boolean" },
                     "show_open_edges": { "type": "boolean" },
-                    "show_inspector": { "type": "boolean" }
+                    "show_bounds": { "type": "boolean" },
+                    "show_inspector": { "type": "boolean" },
+                    "lighting_preset": { "type": "string", "enum": ["studio", "rim", "flat"] },
+                    "background_preset": { "type": "string", "enum": ["dark", "gray", "light"] },
+                    "turntable": { "type": "boolean" }
                 },
                 "additionalProperties": false
             }

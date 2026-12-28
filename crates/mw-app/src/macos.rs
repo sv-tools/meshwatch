@@ -2,7 +2,7 @@ use crate::mcp::{AppEvent, MenuExportKind};
 use crate::recent::format_recent_labels;
 use mw_core::about;
 use objc2::rc::Retained;
-use objc2::runtime::AnyObject;
+use objc2::runtime::{AnyClass, AnyObject, Bool, Imp, Sel};
 use objc2::{AnyThread, MainThreadOnly, define_class, msg_send, sel};
 use objc2_app_kit::{
     NSAboutPanelOptionApplicationIcon, NSAboutPanelOptionApplicationName,
@@ -12,7 +12,7 @@ use objc2_app_kit::{
     NSSavePanel, NSTextAlignment,
 };
 use objc2_foundation::{
-    MainThreadMarker, NSAttributedString, NSData, NSDictionary, NSMutableAttributedString,
+    MainThreadMarker, NSArray, NSAttributedString, NSData, NSDictionary, NSMutableAttributedString,
     NSObject, NSRange, NSString, NSURL,
 };
 use std::path::PathBuf;
@@ -90,6 +90,11 @@ define_class!(
             show_save_dialog(MenuExportKind::ScreenshotPng);
         }
 
+        #[unsafe(method(exportReportCardPng:))]
+        fn export_report_card_png(&self, _sender: Option<&AnyObject>) {
+            show_save_dialog(MenuExportKind::ReportCardPng);
+        }
+
         #[unsafe(method(exportReportJson:))]
         fn export_report_json(&self, _sender: Option<&AnyObject>) {
             show_save_dialog(MenuExportKind::ReportJson);
@@ -122,11 +127,119 @@ static RECENT_MENU: OnceLock<SendPtr<NSMenu>> = OnceLock::new();
 static EVENT_PROXY: OnceLock<EventLoopProxy<AppEvent>> = OnceLock::new();
 static RECENT_PATHS: OnceLock<Mutex<Vec<PathBuf>>> = OnceLock::new();
 static ACTIVE_STEM: OnceLock<Mutex<Option<String>>> = OnceLock::new();
+static PENDING_OPEN_FILES: OnceLock<Mutex<Vec<PathBuf>>> = OnceLock::new();
 
 pub fn set_active_asset_stem(stem: Option<&str>) {
     if let Ok(mut guard) = ACTIVE_STEM.get_or_init(|| Mutex::new(None)).lock() {
         *guard = stem.map(str::to_string);
     }
+}
+
+/// Drains any file paths delivered by macOS Finder (`application:openURLs:` / `openFile:`)
+/// before the window finished initializing.
+pub fn take_pending_open_files() -> Vec<PathBuf> {
+    PENDING_OPEN_FILES
+        .get_or_init(|| Mutex::new(Vec::new()))
+        .lock()
+        .map(|mut guard| std::mem::take(&mut *guard))
+        .unwrap_or_default()
+}
+
+/// Safely attaches `application:openURLs:` and `application:openFile:` methods to winit's
+/// existing `NSApplicationDelegate` class (without replacing winit's delegate) so Finder
+/// double-clicks and "Open With -> meshwatch" open `.glb`/`.gltf` files directly.
+pub fn install_finder_open_handler() {
+    let Some(mtm) = MainThreadMarker::new() else {
+        return;
+    };
+    let app = NSApplication::sharedApplication(mtm);
+    let delegate: Option<Retained<AnyObject>> = unsafe { msg_send![&*app, delegate] };
+    let Some(delegate) = delegate else {
+        return;
+    };
+    let cls: &AnyClass = delegate.class();
+    let cls_ptr = (cls as *const AnyClass).cast_mut();
+
+    unsafe {
+        if !cls.responds_to(sel!(application:openURLs:)) {
+            let imp: Imp = std::mem::transmute::<
+                unsafe extern "C" fn(*mut AnyObject, Sel, *mut AnyObject, *mut NSArray<NSURL>),
+                Imp,
+            >(finder_open_urls);
+            let _ = objc2::ffi::class_addMethod(
+                cls_ptr.cast(),
+                sel!(application:openURLs:),
+                imp,
+                c"v@:@@".as_ptr(),
+            );
+        }
+
+        if !cls.responds_to(sel!(application:openFile:)) {
+            let imp: Imp = std::mem::transmute::<
+                unsafe extern "C" fn(*mut AnyObject, Sel, *mut AnyObject, *mut NSString) -> Bool,
+                Imp,
+            >(finder_open_file);
+            let _ = objc2::ffi::class_addMethod(
+                cls_ptr.cast(),
+                sel!(application:openFile:),
+                imp,
+                c"B@:@@".as_ptr(),
+            );
+        }
+    }
+}
+
+unsafe extern "C" fn finder_open_urls(
+    _this: *mut AnyObject,
+    _cmd: Sel,
+    _app: *mut AnyObject,
+    urls: *mut NSArray<NSURL>,
+) {
+    if urls.is_null() {
+        return;
+    }
+    let urls_ref = unsafe { &*urls };
+    let mut paths = Vec::new();
+    for url in urls_ref.iter() {
+        if let Some(ns_path) = url.path() {
+            paths.push(PathBuf::from(ns_path.to_string()));
+        }
+    }
+    deliver_finder_paths(paths);
+}
+
+unsafe extern "C" fn finder_open_file(
+    _this: *mut AnyObject,
+    _cmd: Sel,
+    _app: *mut AnyObject,
+    filename: *mut NSString,
+) -> Bool {
+    if filename.is_null() {
+        return Bool::NO;
+    }
+    let ns_path = unsafe { &*filename };
+    let path = PathBuf::from(ns_path.to_string());
+    deliver_finder_paths(vec![path]);
+    Bool::YES
+}
+
+fn deliver_finder_paths(paths: Vec<PathBuf>) {
+    if paths.is_empty() {
+        return;
+    }
+    if let Some(proxy) = EVENT_PROXY.get() {
+        let _ = proxy.send_event(AppEvent::OpenFiles(paths));
+    } else if let Ok(mut guard) = PENDING_OPEN_FILES
+        .get_or_init(|| Mutex::new(Vec::new()))
+        .lock()
+    {
+        guard.extend(paths);
+    }
+}
+
+/// Opens the native save dialog to export a Validation Report Card PNG.
+pub fn show_export_report_card_dialog() {
+    show_save_dialog(MenuExportKind::ReportCardPng);
 }
 
 fn send_event(event: AppEvent) {
@@ -208,6 +321,7 @@ pub fn install_app_icon_and_menus(proxy: EventLoopProxy<AppEvent>, initial_recen
     // 2. Install native `File` menu right next to the application menu
     install_file_menu(mtm, &main_menu, target);
     update_recent_files_menu(initial_recent);
+    install_finder_open_handler();
 }
 
 fn install_file_menu(mtm: MainThreadMarker, main_menu: &NSMenu, target: &AnyObject) {
@@ -295,6 +409,14 @@ fn install_file_menu(mtm: MainThreadMarker, main_menu: &NSMenu, target: &AnyObje
         NSEventModifierFlags::empty(),
         Some(target),
         Some(sel!(exportScreenshotPng:)),
+    ));
+    export_menu.addItem(&make_menu_item(
+        mtm,
+        "Validation Report Card (.png)…",
+        "",
+        NSEventModifierFlags::empty(),
+        Some(target),
+        Some(sel!(exportReportCardPng:)),
     ));
     export_menu.addItem(&make_menu_item(
         mtm,
@@ -478,6 +600,9 @@ fn show_save_dialog(kind: MenuExportKind) {
         MenuExportKind::Stl => ("Export Binary STL", format!("{stem}.stl")),
         MenuExportKind::Ply => ("Export Stanford PLY", format!("{stem}.ply")),
         MenuExportKind::ScreenshotPng => ("Export Viewport Screenshot", format!("{stem}.png")),
+        MenuExportKind::ReportCardPng => {
+            ("Export Validation Report Card", format!("{stem}_card.png"))
+        }
         MenuExportKind::ReportJson => ("Export Validation Report", format!("{stem}_report.json")),
     };
 

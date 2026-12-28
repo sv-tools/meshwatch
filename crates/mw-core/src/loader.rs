@@ -1,6 +1,10 @@
+use crate::animation::{
+    AnimationChannel, AnimationClip, AnimationData, ChannelProperty, Interpolation,
+    PrimitiveAnimationBinding, SceneNode, SkinData,
+};
 use crate::asset::{
-    AssetMetrics, BoundingBox, LoadedAsset, MaterialInfo, MeshPrimitive, TextureData, TextureUsage,
-    Vertex,
+    AssetMetrics, BoundingBox, LoadedAsset, MaterialInfo, MemoryFootprint, MeshPrimitive,
+    PivotMetrics, TextureData, TextureUsage, Vertex,
 };
 use crate::topology::analyze_topology;
 use glam::{Mat3, Mat4, Vec2, Vec3};
@@ -222,18 +226,39 @@ fn build_loaded_asset(
         });
     }
 
+    let clips = parse_animations(&document, &buffers);
+    let has_animations = !clips.is_empty();
+    let (skins, joint_count) = parse_skins(&document, &buffers);
+
     let mut primitives = Vec::new();
+    let mut anim_bindings: Vec<Option<PrimitiveAnimationBinding>> = Vec::new();
 
     if let Some(scene) = document
         .default_scene()
         .or_else(|| document.scenes().next())
     {
         for node in scene.nodes() {
-            visit_node(&node, Mat4::IDENTITY, &buffers, &mut primitives);
+            visit_node(
+                &node,
+                Mat4::IDENTITY,
+                &buffers,
+                has_animations,
+                &mut primitives,
+                &mut anim_bindings,
+            );
         }
     } else {
         for mesh in document.meshes() {
-            extract_mesh(&mesh, Mat4::IDENTITY, &buffers, &mut primitives);
+            extract_mesh(
+                &mesh,
+                Mat4::IDENTITY,
+                None,
+                None,
+                &buffers,
+                false,
+                &mut primitives,
+                &mut anim_bindings,
+            );
         }
     }
 
@@ -267,6 +292,23 @@ fn build_loaded_asset(
         (acc.0.max(t.width), acc.1.max(t.height))
     });
 
+    let vram = MemoryFootprint::compute(&primitives, &textures);
+    let pivot = PivotMetrics::from_bounds(bounds);
+    let animation_count = clips.len();
+
+    let animation = if has_animations {
+        let nodes = parse_scene_nodes(&document);
+        Some(AnimationData {
+            nodes,
+            clips,
+            skins,
+            joint_count,
+            bindings: anim_bindings,
+        })
+    } else {
+        None
+    };
+
     let metrics = AssetMetrics {
         triangle_count: topology.triangle_count,
         vertex_count: topology.vertex_count,
@@ -277,6 +319,10 @@ fn build_loaded_asset(
         max_texture_height,
         bounds,
         topology,
+        vram,
+        pivot,
+        animation_count,
+        joint_count,
     };
 
     Ok(LoadedAsset {
@@ -287,6 +333,7 @@ fn build_loaded_asset(
         textures,
         missing_textures,
         metrics,
+        animation,
     })
 }
 
@@ -627,6 +674,7 @@ fn refresh_texture_metrics(asset: &mut LoadedAsset) {
     asset.metrics.texture_count = asset.textures.len();
     asset.metrics.max_texture_width = max_w;
     asset.metrics.max_texture_height = max_h;
+    asset.metrics.vram = MemoryFootprint::compute(&asset.primitives, &asset.textures);
 }
 
 fn decode_image_file(path: &Path) -> Result<DecodedImage, LoadError> {
@@ -732,29 +780,177 @@ fn record_usage(textures: &mut [TextureData], image_index: Option<usize>, usage:
     }
 }
 
+fn parse_scene_nodes(document: &gltf::Document) -> Vec<SceneNode> {
+    let mut nodes: Vec<SceneNode> = document
+        .nodes()
+        .map(|node| {
+            let (t, r, s) = node.transform().decomposed();
+            SceneNode {
+                index: node.index(),
+                name: node.name().map(str::to_string),
+                parent: None,
+                rest_translation: t,
+                rest_rotation: r,
+                rest_scale: s,
+            }
+        })
+        .collect();
+
+    for node in document.nodes() {
+        let parent_idx = node.index();
+        for child in node.children() {
+            if let Some(child_slot) = nodes.get_mut(child.index()) {
+                child_slot.parent = Some(parent_idx);
+            }
+        }
+    }
+    nodes
+}
+
+fn parse_skins(
+    document: &gltf::Document,
+    buffers: &[gltf::buffer::Data],
+) -> (Vec<SkinData>, usize) {
+    let mut skins = Vec::new();
+    let mut unique_joints = std::collections::HashSet::new();
+
+    for skin in document.skins() {
+        let joints: Vec<usize> = skin.joints().map(|j| j.index()).collect();
+        for &j in &joints {
+            unique_joints.insert(j);
+        }
+        let reader = skin.reader(|buffer| Some(&buffers[buffer.index()]));
+        let inverse_bind_matrices: Vec<[[f32; 4]; 4]> = reader
+            .read_inverse_bind_matrices()
+            .map(|iter| iter.collect())
+            .unwrap_or_else(|| vec![Mat4::IDENTITY.to_cols_array_2d(); joints.len()]);
+        skins.push(SkinData {
+            joints,
+            inverse_bind_matrices,
+        });
+    }
+
+    (skins, unique_joints.len())
+}
+
+fn parse_animations(
+    document: &gltf::Document,
+    buffers: &[gltf::buffer::Data],
+) -> Vec<AnimationClip> {
+    let mut clips = Vec::new();
+
+    for (idx, anim) in document.animations().enumerate() {
+        let mut channels = Vec::new();
+        let mut duration = 0.0_f32;
+
+        for channel in anim.channels() {
+            let target_node = channel.target().node().index();
+            let interpolation = match channel.sampler().interpolation() {
+                gltf::animation::Interpolation::Linear => Interpolation::Linear,
+                gltf::animation::Interpolation::Step => Interpolation::Step,
+                gltf::animation::Interpolation::CubicSpline => Interpolation::CubicSpline,
+            };
+
+            let reader = channel.reader(|buffer| Some(&buffers[buffer.index()]));
+            let Some(inputs) = reader.read_inputs() else {
+                continue;
+            };
+            let times: Vec<f32> = inputs.collect();
+            if times.is_empty() {
+                continue;
+            }
+            if let Some(&max_t) = times.last() {
+                duration = duration.max(max_t);
+            }
+
+            let Some(outputs) = reader.read_outputs() else {
+                continue;
+            };
+            let property = match outputs {
+                gltf::animation::util::ReadOutputs::Translations(iter) => {
+                    ChannelProperty::Translation(iter.collect())
+                }
+                gltf::animation::util::ReadOutputs::Rotations(iter) => {
+                    ChannelProperty::Rotation(iter.into_f32().collect())
+                }
+                gltf::animation::util::ReadOutputs::Scales(iter) => {
+                    ChannelProperty::Scale(iter.collect())
+                }
+                gltf::animation::util::ReadOutputs::MorphTargetWeights(_) => continue,
+            };
+
+            channels.push(AnimationChannel {
+                target_node,
+                times,
+                interpolation,
+                property,
+            });
+        }
+
+        if !channels.is_empty() {
+            let name = anim
+                .name()
+                .filter(|s| !s.trim().is_empty())
+                .map(str::to_string)
+                .unwrap_or_else(|| format!("Clip {}", idx + 1));
+            clips.push(AnimationClip {
+                name,
+                duration,
+                channels,
+            });
+        }
+    }
+
+    clips
+}
+
 fn visit_node(
     node: &gltf::Node,
     parent_transform: Mat4,
     buffers: &[gltf::buffer::Data],
+    capture_anim: bool,
     out_primitives: &mut Vec<MeshPrimitive>,
+    out_bindings: &mut Vec<Option<PrimitiveAnimationBinding>>,
 ) {
     let local = Mat4::from_cols_array_2d(&node.transform().matrix());
     let world = parent_transform * local;
 
     if let Some(mesh) = node.mesh() {
-        extract_mesh(&mesh, world, buffers, out_primitives);
+        let skin_index = node.skin().map(|s| s.index());
+        extract_mesh(
+            &mesh,
+            world,
+            Some(node.index()),
+            skin_index,
+            buffers,
+            capture_anim,
+            out_primitives,
+            out_bindings,
+        );
     }
 
     for child in node.children() {
-        visit_node(&child, world, buffers, out_primitives);
+        visit_node(
+            &child,
+            world,
+            buffers,
+            capture_anim,
+            out_primitives,
+            out_bindings,
+        );
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn extract_mesh(
     mesh: &gltf::Mesh,
     world: Mat4,
+    node_index: Option<usize>,
+    skin_index: Option<usize>,
     buffers: &[gltf::buffer::Data],
+    capture_anim: bool,
     out_primitives: &mut Vec<MeshPrimitive>,
+    out_bindings: &mut Vec<Option<PrimitiveAnimationBinding>>,
 ) {
     let linear = Mat3::from_mat4(world);
     let det = linear.determinant();
@@ -776,12 +972,14 @@ fn extract_mesh(
             continue;
         };
 
-        let raw_positions: Vec<Vec3> = positions_iter
-            .map(|p| world.transform_point3(Vec3::from_array(p)))
-            .collect();
-        if raw_positions.is_empty() {
+        let local_positions: Vec<Vec3> = positions_iter.map(Vec3::from_array).collect();
+        if local_positions.is_empty() {
             continue;
         }
+        let raw_positions: Vec<Vec3> = local_positions
+            .iter()
+            .map(|&p| world.transform_point3(p))
+            .collect();
 
         let mut indices: Vec<u32> = match reader.read_indices() {
             Some(iter) => iter.into_u32().collect(),
@@ -804,28 +1002,31 @@ fn extract_mesh(
             .map(|tc| tc.into_f32().map(Vec2::from_array).collect())
             .unwrap_or_else(|| vec![Vec2::ZERO; raw_positions.len()]);
 
-        let normals: Vec<Vec3> = match reader.read_normals() {
+        let local_normals: Vec<Vec3> = match reader.read_normals() {
             Some(iter) => iter
-                .map(|n| {
-                    let transformed = normal_matrix * Vec3::from_array(n);
-                    transformed.try_normalize().unwrap_or(Vec3::Y)
-                })
+                .map(|n| Vec3::from_array(n).try_normalize().unwrap_or(Vec3::Y))
                 .collect(),
-            None => compute_normals(&raw_positions, &indices),
+            None => compute_normals(&local_positions, &indices),
         };
+        let normals: Vec<Vec3> = local_normals
+            .iter()
+            .map(|&n| (normal_matrix * n).try_normalize().unwrap_or(Vec3::Y))
+            .collect();
 
-        let tangents: Vec<[f32; 4]> = match reader.read_tangents() {
-            Some(iter) => iter
-                .map(|t| {
-                    let dir = (linear * Vec3::new(t[0], t[1], t[2]))
-                        .try_normalize()
-                        .unwrap_or(Vec3::X);
-                    let w = if flip_winding { -t[3] } else { t[3] };
-                    [dir.x, dir.y, dir.z, w]
-                })
-                .collect(),
-            None => compute_tangents(&raw_positions, &normals, &uvs, &indices),
+        let local_tangents: Vec<[f32; 4]> = match reader.read_tangents() {
+            Some(iter) => iter.collect(),
+            None => compute_tangents(&local_positions, &local_normals, &uvs, &indices),
         };
+        let tangents: Vec<[f32; 4]> = local_tangents
+            .iter()
+            .map(|&t| {
+                let dir = (linear * Vec3::new(t[0], t[1], t[2]))
+                    .try_normalize()
+                    .unwrap_or(Vec3::X);
+                let w = if flip_winding { -t[3] } else { t[3] };
+                [dir.x, dir.y, dir.z, w]
+            })
+            .collect();
 
         let vertices = (0..raw_positions.len())
             .map(|i| Vertex {
@@ -835,6 +1036,40 @@ fn extract_mesh(
                 uv: uvs.get(i).copied().unwrap_or(Vec2::ZERO).to_array(),
             })
             .collect();
+
+        if capture_anim {
+            if let Some(n_idx) = node_index {
+                let local_vertices = (0..local_positions.len())
+                    .map(|i| Vertex {
+                        position: local_positions[i].to_array(),
+                        normal: local_normals.get(i).copied().unwrap_or(Vec3::Y).to_array(),
+                        tangent: local_tangents
+                            .get(i)
+                            .copied()
+                            .unwrap_or([1.0, 0.0, 0.0, 1.0]),
+                        uv: uvs.get(i).copied().unwrap_or(Vec2::ZERO).to_array(),
+                    })
+                    .collect();
+                let joints: Vec<[u16; 4]> = reader
+                    .read_joints(0)
+                    .map(|j| j.into_u16().collect())
+                    .unwrap_or_default();
+                let weights: Vec<[f32; 4]> = reader
+                    .read_weights(0)
+                    .map(|w| w.into_f32().collect())
+                    .unwrap_or_default();
+
+                out_bindings.push(Some(PrimitiveAnimationBinding {
+                    node_index: n_idx,
+                    skin_index,
+                    local_vertices,
+                    joints,
+                    weights,
+                }));
+            } else {
+                out_bindings.push(None);
+            }
+        }
 
         out_primitives.push(MeshPrimitive {
             name: format!("{mesh_name}[{prim_idx}]"),

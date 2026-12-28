@@ -1,3 +1,4 @@
+use crate::animation::AnimationData;
 use glam::Vec3;
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
@@ -154,11 +155,94 @@ pub struct TopologyStats {
     /// Representative 3D endpoints of open boundary edges for viewport highlighting.
     #[serde(skip)]
     pub open_edge_segments: Vec<([f32; 3], [f32; 3])>,
+    /// Representative 3D endpoints of non-manifold edges (shared by >2 triangles).
+    #[serde(skip)]
+    pub non_manifold_edge_segments: Vec<([f32; 3], [f32; 3])>,
 }
 
 impl TopologyStats {
     pub fn is_watertight(&self) -> bool {
         self.triangle_count > 0 && self.open_edge_count == 0
+    }
+}
+
+/// Estimated GPU VRAM footprint for geometry and decoded textures (including mipmap chain ~4/3x).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MemoryFootprint {
+    pub geometry_bytes: u64,
+    pub texture_bytes: u64,
+    pub total_vram_bytes: u64,
+}
+
+impl MemoryFootprint {
+    /// Interleaved GPU vertex stride: position (12) + normal (12) + tangent (16) + uv (8) = 48 bytes.
+    pub const GPU_VERTEX_STRIDE_BYTES: u64 = 48;
+
+    pub fn compute(primitives: &[MeshPrimitive], textures: &[TextureData]) -> Self {
+        let geometry_bytes: u64 = primitives
+            .iter()
+            .map(|p| {
+                (p.vertices.len() as u64) * Self::GPU_VERTEX_STRIDE_BYTES
+                    + (p.indices.len() as u64) * 4
+            })
+            .sum();
+
+        let texture_bytes: u64 = textures
+            .iter()
+            .map(|t| {
+                let base = (t.width as u64) * (t.height as u64) * 4;
+                base + (base / 3)
+            })
+            .sum();
+
+        Self {
+            geometry_bytes,
+            texture_bytes,
+            total_vram_bytes: geometry_bytes + texture_bytes,
+        }
+    }
+}
+
+/// Formats a byte count into a human-readable string (e.g., `12.4 MB`, `512 KB`, `840 B`).
+pub fn format_bytes(bytes: u64) -> String {
+    const KB: f64 = 1024.0;
+    const MB: f64 = 1024.0 * 1024.0;
+    const GB: f64 = 1024.0 * 1024.0 * 1024.0;
+    let b = bytes as f64;
+    if b >= GB {
+        format!("{:.2} GB", b / GB)
+    } else if b >= MB {
+        format!("{:.2} MB", b / MB)
+    } else if b >= KB {
+        format!("{:.1} KB", b / KB)
+    } else {
+        format!("{bytes} B")
+    }
+}
+
+/// Pivot / floor alignment metrics relative to world origin `(0, 0, 0)` and ground plane `Y = 0`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
+pub struct PivotMetrics {
+    /// Minimum Y coordinate in meters (`0.0` = resting on floor, `>0` floating, `<0` sunk below floor).
+    pub floor_offset_y: f32,
+    /// Bounding box center `[x, z]` offset from world origin in meters.
+    pub origin_offset_xz: [f32; 2],
+    /// Euclidean XZ distance from world origin `(0, 0)` in meters.
+    pub origin_distance_xz: f32,
+}
+
+impl PivotMetrics {
+    pub fn from_bounds(bounds: BoundingBox) -> Self {
+        if !bounds.is_valid() {
+            return Self::default();
+        }
+        let center = bounds.center();
+        let dist = (center.x * center.x + center.z * center.z).sqrt();
+        Self {
+            floor_offset_y: bounds.min.y,
+            origin_offset_xz: [center.x, center.z],
+            origin_distance_xz: dist,
+        }
     }
 }
 
@@ -174,6 +258,10 @@ pub struct AssetMetrics {
     pub max_texture_height: u32,
     pub bounds: BoundingBox,
     pub topology: TopologyStats,
+    pub vram: MemoryFootprint,
+    pub pivot: PivotMetrics,
+    pub animation_count: usize,
+    pub joint_count: usize,
 }
 
 /// Complete loaded asset ready for validation and rendering.
@@ -187,4 +275,6 @@ pub struct LoadedAsset {
     /// External texture URIs referenced by the glTF that could not be found or decoded.
     pub missing_textures: Vec<String>,
     pub metrics: AssetMetrics,
+    /// Optional animation clips & skinning data (None for static meshes).
+    pub animation: Option<AnimationData>,
 }

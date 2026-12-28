@@ -105,12 +105,25 @@ jobs:
           shasum -a 256 "$archive" > "${archive}.sha256"
           echo "archive=${archive}" >> "$GITHUB_OUTPUT"
 
+          if [[ "$TARGET" == "aarch64-apple-darwin" ]]; then
+            app_zip="meshwatch-${VERSION}-${TARGET}.app.zip"
+            bash scripts/package-macos-app.sh \
+              --bin-dir "target/${TARGET}/release" \
+              --out-dir "target/${TARGET}/release" \
+              --version "$VERSION" \
+              --zip "$app_zip"
+            shasum -a 256 "$app_zip" > "${app_zip}.sha256"
+            echo "app_zip=${app_zip}" >> "$GITHUB_OUTPUT"
+          fi
+
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: meshwatch-${{ matrix.target }}
           path: |
             ${{ steps.pack.outputs.archive }}
             ${{ steps.pack.outputs.archive }}.sha256
+            ${{ steps.pack.outputs.app_zip }}
+            ${{ steps.pack.outputs.app_zip }}.sha256
 
   DraftRelease:
     name: Sign, Attest & Draft Release
@@ -167,3 +180,5 @@ jobs:
             artifacts/meshwatch-${{ needs.VerifyTag.outputs.version }}-*.tar.gz
             artifacts/meshwatch-${{ needs.VerifyTag.outputs.version }}-*.tar.gz.sha256
             artifacts/meshwatch-${{ needs.VerifyTag.outputs.version }}-*.tar.gz.bundle
+            artifacts/meshwatch-${{ needs.VerifyTag.outputs.version }}-*.app.zip
+            artifacts/meshwatch-${{ needs.VerifyTag.outputs.version }}-*.app.zip.sha256

@@ -69,6 +69,7 @@ pub fn analyze_topology(primitives: &[MeshPrimitive], weld_epsilon_meters: f32) 
     let mut open_edge_count = 0usize;
     let mut non_manifold_edge_count = 0usize;
     let mut open_edge_segments = Vec::new();
+    let mut non_manifold_edge_segments = Vec::new();
 
     for (&(u, v), &count) in &edge_counts {
         if count == 1 {
@@ -76,6 +77,7 @@ pub fn analyze_topology(primitives: &[MeshPrimitive], weld_epsilon_meters: f32) 
             open_edge_segments.push((id_to_pos[u as usize], id_to_pos[v as usize]));
         } else if count > 2 {
             non_manifold_edge_count += 1;
+            non_manifold_edge_segments.push((id_to_pos[u as usize], id_to_pos[v as usize]));
         }
     }
 
@@ -88,5 +90,6 @@ pub fn analyze_topology(primitives: &[MeshPrimitive], weld_epsilon_meters: f32) 
         non_manifold_edge_count,
         degenerate_triangle_count,
         open_edge_segments,
+        non_manifold_edge_segments,
     }
 }

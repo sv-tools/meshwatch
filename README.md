@@ -28,39 +28,39 @@ Prebuilt tarballs, SHA-256 checksums, keyless Cosign bundles, and SLSA build pro
 ### Headless CLI Validator (`mw-cli`)
 
 ```bash
-# Validate against default rules (12k tris, watertight, 1 material, <= 2K PBR)
+# Validate against default rules or project `.meshwatch.toml`
 cargo run -p mw-cli -- check assets/cube_valid.glb
+
+# Batch-validate an entire directory recursively (exits 1 on any failure)
+cargo run -p mw-cli -- check assets/ --recursive
 
 # Override budgets or supply a custom preset
 cargo run -p mw-cli -- check assets/cube_valid.glb --budget 12000 --preset presets/default_game_asset.toml
 
-# Inspect a failing asset (exits with code 1)
-cargo run -p mw-cli -- check assets/open_box_issues.glb
-
 # Machine-readable JSON output
 cargo run -p mw-cli -- check assets/cube_valid.glb --json
 
-# Detailed geometry / material / texture dump
+# Detailed geometry / material / texture / VRAM / animation dump
 cargo run -p mw-cli -- inspect assets/cube_valid.glb
+
+# Convert / repack into self-contained .glb or .obj / .stl / .ply
+cargo run -p mw-cli -- convert assets/cube_valid.glb out.obj
 ```
 
 ### Native Viewer (`mw-app` / `meshwatch`)
 
 ```bash
-# Launch with a .glb file (or launch bare and drag-and-drop any .glb/.gltf)
+# Launch with one or more .glb/.gltf files (or launch bare and drag-and-drop)
 cargo run -p mw-app -- assets/cube_valid.glb
 ```
 
-#### Viewer Controls
-- **Left Drag**: Orbit camera
-- **Right Drag** or **Shift + Left Drag** or **Middle Drag**: Pan
-- **Scroll**: Zoom
-- **Drag & Drop**: Drop any `.glb` or `.gltf` file into the window to inspect & validate
-- **`1`–`5`**: Switch render channel (`1` PBR Lit, `2` Base Color, `3` Normal, `4` Metallic, `5` Roughness)
-- **`W`**: Toggle wireframe overlay
-- **`G`**: Toggle 1m floor grid & XYZ axes (`+Z` blue arrow)
-- **`O`**: Toggle open boundary edge highlight (red)
-- **`R`**: Re-frame camera to bounding box
+#### Viewer Controls & Features
+- **Left Drag**: Orbit camera · **Right / Middle / Shift+Left Drag**: Pan · **Scroll**: Zoom
+- **Drag & Drop**: Drop `.glb`/`.gltf` models or external `.png`/`.jpg` PBR textures directly into the window
+- **`1`–`0` & `U`**: Switch render channels (`1` PBR Lit, `2` Base Color, `3` Normal, `4` Metallic, `5` Roughness, `6` Emissive, `7` AO, `8` UVs, `9` Clay, `0` Backfaces, `U` UV Checker)
+- **`W` / `G` / `B` / `O`**: Toggle Wireframe, 1m Floor Grid, 3D Bounding Box, and Open (red) + Non-Manifold (amber) Edge overlays
+- **`Space` / `P` / `R` / `I`**: Toggle Turntable spin, Play/Pause glTF animations, Re-frame camera, and collapse/expand Inspector
+- **Compare & Hot Reload**: Split-screen LOD comparison with locked cameras & live deltas, automatic file-watching (`Auto-reload`), `.meshwatch.toml` per-project glob budgets, and one-click PNG **Validation Report Card** export (`Card` button or `File → Export ▸`)
 
 ## MCP Server (AI Agent Control + Screenshots)
 

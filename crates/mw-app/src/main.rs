@@ -6,26 +6,33 @@ mod macos;
 mod mcp;
 mod recent;
 mod renderer;
+mod report_card;
 mod watcher;
 
 use crate::camera::OrbitCamera;
-use crate::hud::{HudState, TabInfo, draw_hud};
+use crate::hud::{AnimationPlayback, HudState, PresetSourceInfo, TabInfo, draw_hud};
 use crate::license::LicenseState;
 #[cfg(target_os = "macos")]
 use crate::mcp::MenuExportKind;
 use crate::mcp::{AppEvent, DEFAULT_MCP_PORT, McpCommand, McpToolOutput, spawn_mcp_server};
 use crate::recent::RecentFiles;
-use crate::renderer::{RenderMode, Renderer, ViewSettings};
+use crate::renderer::{
+    BackgroundPreset, LightingPreset, RenderMode, Renderer, SceneLayout, ViewSettings,
+};
+use crate::report_card::{
+    CARD_HEIGHT_PX, CARD_PPP, CARD_WIDTH_PX, card_scene_viewport_px, draw_report_card_ui,
+};
 use crate::watcher::HotReloader;
 use glam::Vec3;
 use mw_core::{
-    LoadedAsset, TextureUsage, ValidationPreset, ValidationReport, attach_external_texture,
-    export_glb, export_obj, export_ply, export_stl, infer_texture_usage_from_path, load_asset,
-    validate_asset,
+    LoadedAsset, ResolvedPreset, TextureUsage, ValidationPreset, ValidationReport,
+    attach_external_texture, export_glb, export_obj, export_ply, export_stl,
+    infer_texture_usage_from_path, load_asset, resolve_preset_for_asset, validate_asset,
 };
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Instant;
 use winit::application::ApplicationHandler;
 use winit::dpi::LogicalSize;
 use winit::event::{ElementState, MouseButton, MouseScrollDelta, WindowEvent};
@@ -38,8 +45,13 @@ struct AssetTab {
     canonical_path: PathBuf,
     asset: LoadedAsset,
     report: ValidationReport,
+    preset: ValidationPreset,
+    preset_source: Option<PathBuf>,
+    matched_override: Option<String>,
+    preset_customized: bool,
     camera: OrbitCamera,
     settings: ViewSettings,
+    anim_playback: AnimationPlayback,
 }
 
 struct App {
@@ -52,6 +64,7 @@ struct App {
 
     tabs: Vec<AssetTab>,
     active_tab_id: Option<u64>,
+    compare_tab_id: Option<u64>,
     next_tab_id: u64,
     fallback_camera: OrbitCamera,
     fallback_settings: ViewSettings,
@@ -67,6 +80,7 @@ struct App {
     middle_pressed: bool,
     modifiers: ModifiersState,
     last_cursor: Option<(f64, f64)>,
+    last_frame_instant: Instant,
 }
 
 impl App {
@@ -95,6 +109,7 @@ impl App {
             egui_state: None,
             tabs: Vec::new(),
             active_tab_id: None,
+            compare_tab_id: None,
             next_tab_id: 1,
             fallback_camera: OrbitCamera::default(),
             fallback_settings: ViewSettings::default(),
@@ -108,7 +123,16 @@ impl App {
             middle_pressed: false,
             modifiers: ModifiersState::empty(),
             last_cursor: None,
+            last_frame_instant: Instant::now(),
         }
+    }
+
+    fn effective_compare_tab_id(&self) -> Option<u64> {
+        let cmp = self.compare_tab_id?;
+        if Some(cmp) == self.active_tab_id {
+            return None;
+        }
+        self.tabs.iter().any(|t| t.id == cmp).then_some(cmp)
     }
 
     fn active_tab(&self) -> Option<&AssetTab> {
@@ -173,11 +197,36 @@ impl App {
         }
     }
 
+    fn active_preset(&self) -> &ValidationPreset {
+        self.active_tab().map(|t| &t.preset).unwrap_or(&self.preset)
+    }
+
+    fn resolve_tab_preset(&mut self, asset_path: &Path) -> ResolvedPreset {
+        match resolve_preset_for_asset(asset_path) {
+            Ok(resolved) => {
+                self.hud.last_error = None;
+                resolved
+            }
+            Err(err) => {
+                self.hud.last_error = Some(format!(
+                    "Failed to parse .meshwatch.toml (using default): {err}"
+                ));
+                ResolvedPreset {
+                    preset: ValidationPreset::default(),
+                    source_path: None,
+                    matched_overrides: Vec::new(),
+                }
+            }
+        }
+    }
+
     fn load_path(&mut self, path: &Path, frame_camera: bool) -> Result<u64, String> {
         let canonical = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
         match load_asset(path) {
             Ok(loaded) => {
-                let report = validate_asset(&loaded, &self.preset);
+                let resolved = self.resolve_tab_preset(&canonical);
+                let matched_override = resolved.matched_override().map(str::to_string);
+                let report = validate_asset(&loaded, &resolved.preset);
 
                 // Reuse existing tab if the same file path is already open
                 if let Some(existing) = self.tabs.iter_mut().find(|t| t.canonical_path == canonical)
@@ -190,9 +239,12 @@ impl App {
                         renderer.upload_asset(tab_id, &loaded);
                     }
                     existing.asset = loaded;
+                    existing.preset = resolved.preset;
+                    existing.preset_source = resolved.source_path;
+                    existing.matched_override = matched_override;
+                    existing.preset_customized = false;
                     existing.report = report;
                     self.active_tab_id = Some(tab_id);
-                    self.hud.last_error = None;
                     self.watch_tab(tab_id);
                     self.record_recent_file(&canonical);
                     self.update_window_title();
@@ -215,11 +267,15 @@ impl App {
                     canonical_path: canonical.clone(),
                     asset: loaded,
                     report,
+                    preset: resolved.preset,
+                    preset_source: resolved.source_path,
+                    matched_override,
+                    preset_customized: false,
                     camera,
                     settings: ViewSettings::default(),
+                    anim_playback: AnimationPlayback::default(),
                 });
                 self.active_tab_id = Some(tab_id);
-                self.hud.last_error = None;
                 self.watch_tab(tab_id);
                 self.record_recent_file(&canonical);
                 self.update_window_title();
@@ -263,6 +319,12 @@ impl App {
                 paths.push(src.clone());
             }
         }
+
+        if let Some(cfg) = &tab.preset_source
+            && !paths.contains(cfg)
+        {
+            paths.push(cfg.clone());
+        }
         paths
     }
 
@@ -274,27 +336,36 @@ impl App {
     }
 
     fn hot_reload_tab(&mut self, tab_id: u64) {
-        let Some(path) = self.tabs.iter().find(|t| t.id == tab_id).map(|t| {
-            t.asset
-                .path
-                .clone()
-                .unwrap_or_else(|| t.canonical_path.clone())
+        let Some((path, canonical)) = self.tabs.iter().find(|t| t.id == tab_id).map(|t| {
+            (
+                t.asset
+                    .path
+                    .clone()
+                    .unwrap_or_else(|| t.canonical_path.clone()),
+                t.canonical_path.clone(),
+            )
         }) else {
             return;
         };
 
+        let resolved = self.resolve_tab_preset(&canonical);
+        let matched_override = resolved.matched_override().map(str::to_string);
+
         match load_asset(&path) {
             Ok(loaded) => {
-                let report = validate_asset(&loaded, &self.preset);
+                let report = validate_asset(&loaded, &resolved.preset);
                 if let Some(renderer) = &mut self.renderer {
                     renderer.upload_asset(tab_id, &loaded);
                 }
                 if let Some(tab) = self.tabs.iter_mut().find(|t| t.id == tab_id) {
                     tab.asset = loaded;
+                    tab.preset = resolved.preset;
+                    tab.preset_source = resolved.source_path;
+                    tab.matched_override = matched_override;
+                    tab.preset_customized = false;
                     tab.report = report;
                 }
                 self.watch_tab(tab_id);
-                self.hud.last_error = None;
                 self.request_redraw();
             }
             Err(err) => {
@@ -327,6 +398,7 @@ impl App {
             MenuExportKind::ScreenshotPng => self
                 .capture_screenshot(None, None, false, Some(path.to_path_buf()))
                 .map(|_| ()),
+            MenuExportKind::ReportCardPng => self.export_report_card_png(path),
             MenuExportKind::ReportJson => {
                 let Some(tab) = self.active_tab() else {
                     self.hud.last_error = Some("No asset loaded to export".to_string());
@@ -412,7 +484,7 @@ impl App {
 
         match attach_external_texture(&mut tab.asset, path, usage, material_index) {
             Ok(_) => {
-                tab.report = validate_asset(&tab.asset, &self.preset);
+                tab.report = validate_asset(&tab.asset, &tab.preset);
                 if let Some(renderer) = &mut self.renderer {
                     renderer.upload_asset(active_id, &tab.asset);
                 }
@@ -432,6 +504,9 @@ impl App {
 
     fn select_tab_by_id(&mut self, tab_id: u64) -> Result<(), String> {
         if self.tabs.iter().any(|t| t.id == tab_id) {
+            if self.compare_tab_id == Some(tab_id) {
+                self.compare_tab_id = self.active_tab_id.filter(|&prev| prev != tab_id);
+            }
             self.active_tab_id = Some(tab_id);
             self.update_window_title();
             self.request_redraw();
@@ -451,9 +526,8 @@ impl App {
             .unwrap_or(0) as isize;
         let len = self.tabs.len() as isize;
         let next_idx = (current_idx + delta).rem_euclid(len) as usize;
-        self.active_tab_id = Some(self.tabs[next_idx].id);
-        self.update_window_title();
-        self.request_redraw();
+        let next_id = self.tabs[next_idx].id;
+        let _ = self.select_tab_by_id(next_id);
     }
 
     fn close_tab_by_id(&mut self, tab_id: u64) -> Result<(), String> {
@@ -466,6 +540,9 @@ impl App {
             renderer.remove_scene(tab_id);
         }
 
+        if self.compare_tab_id == Some(tab_id) {
+            self.compare_tab_id = None;
+        }
         if self.active_tab_id == Some(tab_id) {
             if self.tabs.is_empty() {
                 self.active_tab_id = None;
@@ -473,6 +550,9 @@ impl App {
                 let next_pos = pos.min(self.tabs.len() - 1);
                 self.active_tab_id = Some(self.tabs[next_pos].id);
             }
+        }
+        if self.compare_tab_id == self.active_tab_id {
+            self.compare_tab_id = None;
         }
         self.update_window_title();
         self.request_redraw();
@@ -483,6 +563,7 @@ impl App {
         self.tabs.clear();
         self.watcher.clear_tabs();
         self.active_tab_id = None;
+        self.compare_tab_id = None;
         if let Some(renderer) = &mut self.renderer {
             renderer.clear_scenes();
         }
@@ -490,10 +571,37 @@ impl App {
         self.request_redraw();
     }
 
-    fn revalidate_all_tabs(&mut self) {
-        for tab in &mut self.tabs {
-            tab.report = validate_asset(&tab.asset, &self.preset);
+    fn revalidate_active_tab(&mut self) {
+        if let Some(id) = self.active_tab_id
+            && let Some(tab) = self.tabs.iter_mut().find(|t| t.id == id)
+        {
+            tab.report = validate_asset(&tab.asset, &tab.preset);
         }
+    }
+
+    fn reset_active_tab_preset(&mut self) {
+        let Some(id) = self.active_tab_id else {
+            self.preset = ValidationPreset::default();
+            return;
+        };
+        let Some(canonical) = self
+            .tabs
+            .iter()
+            .find(|t| t.id == id)
+            .map(|t| t.canonical_path.clone())
+        else {
+            return;
+        };
+        let resolved = self.resolve_tab_preset(&canonical);
+        let matched_override = resolved.matched_override().map(str::to_string);
+        if let Some(tab) = self.tabs.iter_mut().find(|t| t.id == id) {
+            tab.preset = resolved.preset;
+            tab.preset_source = resolved.source_path;
+            tab.matched_override = matched_override;
+            tab.preset_customized = false;
+            tab.report = validate_asset(&tab.asset, &tab.preset);
+        }
+        self.watch_tab(id);
     }
 
     fn state_json(&self) -> Value {
@@ -541,6 +649,7 @@ impl App {
 
         json!({
             "active_tab_id": self.active_tab_id,
+            "compare_tab_id": self.effective_compare_tab_id(),
             "tabs": tabs_json,
             "asset": asset_json,
             "report": active.map(|t| &t.report),
@@ -549,7 +658,11 @@ impl App {
                 "show_wireframe": settings.show_wireframe,
                 "show_grid": settings.show_grid,
                 "show_open_edges": settings.show_open_edges,
+                "show_bounds": settings.show_bounds,
                 "show_inspector": self.hud.show_inspector,
+                "lighting_preset": settings.lighting_preset.as_id(),
+                "background_preset": settings.background_preset.as_id(),
+                "turntable": settings.turntable,
                 "hot_reload_enabled": self.hud.hot_reload_enabled,
             },
             "camera": {
@@ -560,7 +673,9 @@ impl App {
                 "yaw_deg": camera.yaw.to_degrees(),
                 "pitch_deg": camera.pitch.to_degrees(),
             },
-            "preset": self.preset,
+            "preset": self.active_preset(),
+            "preset_source": active.and_then(|t| t.preset_source.as_ref()),
+            "matched_override": active.and_then(|t| t.matched_override.as_deref()),
             "mcp_port": self.hud.mcp_port,
         })
     }
@@ -629,7 +744,11 @@ impl App {
                 show_wireframe,
                 show_grid,
                 show_open_edges,
+                show_bounds,
                 show_inspector,
+                lighting_preset,
+                background_preset,
+                turntable,
             } => {
                 if let Some(mode_str) = render_mode {
                     let mode = RenderMode::from_id(&mode_str)?;
@@ -644,8 +763,22 @@ impl App {
                 if let Some(v) = show_open_edges {
                     self.active_settings_mut().show_open_edges = v;
                 }
+                if let Some(v) = show_bounds {
+                    self.active_settings_mut().show_bounds = v;
+                }
                 if let Some(v) = show_inspector {
                     self.hud.show_inspector = v;
+                }
+                if let Some(lp_str) = lighting_preset {
+                    let lp = LightingPreset::from_id(&lp_str)?;
+                    self.active_settings_mut().lighting_preset = lp;
+                }
+                if let Some(bg_str) = background_preset {
+                    let bg = BackgroundPreset::from_id(&bg_str)?;
+                    self.active_settings_mut().background_preset = bg;
+                }
+                if let Some(v) = turntable {
+                    self.active_settings_mut().turntable = v;
                 }
                 self.request_redraw();
                 Ok(McpToolOutput::Json(self.state_json()))
@@ -696,27 +829,36 @@ impl App {
                 reset_default,
             } => {
                 if reset_default {
-                    self.preset = ValidationPreset::default();
-                }
-                if let Some(v) = max_triangles {
-                    self.preset.geometry.max_triangles = v;
-                    if self.preset.geometry.warn_triangles > v {
-                        self.preset.geometry.warn_triangles = v;
+                    self.reset_active_tab_preset();
+                } else {
+                    let target_preset = if let Some(id) = self.active_tab_id
+                        && let Some(tab) = self.tabs.iter_mut().find(|t| t.id == id)
+                    {
+                        tab.preset_customized = true;
+                        &mut tab.preset
+                    } else {
+                        &mut self.preset
+                    };
+                    if let Some(v) = max_triangles {
+                        target_preset.geometry.max_triangles = v;
+                        if target_preset.geometry.warn_triangles > v {
+                            target_preset.geometry.warn_triangles = v;
+                        }
                     }
+                    if let Some(v) = warn_triangles {
+                        target_preset.geometry.warn_triangles = v;
+                    }
+                    if let Some(v) = max_materials {
+                        target_preset.materials.max_materials = v;
+                    }
+                    if let Some(v) = max_texture_resolution {
+                        target_preset.textures.max_resolution = v;
+                    }
+                    if let Some(v) = require_watertight {
+                        target_preset.topology.require_watertight = v;
+                    }
+                    self.revalidate_active_tab();
                 }
-                if let Some(v) = warn_triangles {
-                    self.preset.geometry.warn_triangles = v;
-                }
-                if let Some(v) = max_materials {
-                    self.preset.materials.max_materials = v;
-                }
-                if let Some(v) = max_texture_resolution {
-                    self.preset.textures.max_resolution = v;
-                }
-                if let Some(v) = require_watertight {
-                    self.preset.topology.require_watertight = v;
-                }
-                self.revalidate_all_tabs();
                 self.request_redraw();
                 Ok(McpToolOutput::Json(self.state_json()))
             }
@@ -753,14 +895,16 @@ impl App {
         let shot_ppp = 1.0_f32;
 
         let active_id = self.active_tab_id;
+        let compare_id = self.effective_compare_tab_id();
         let mut settings_copy = self.active_settings();
+        let mut shot_viewport_rect = egui::Rect::from_min_size(
+            egui::Pos2::ZERO,
+            egui::vec2(out_w as f32 / shot_ppp, out_h as f32 / shot_ppp),
+        );
 
         let egui_output = if include_hud {
             let mut raw_input = egui::RawInput {
-                screen_rect: Some(egui::Rect::from_min_size(
-                    egui::Pos2::ZERO,
-                    egui::vec2(out_w as f32 / shot_ppp, out_h as f32 / shot_ppp),
-                )),
+                screen_rect: Some(shot_viewport_rect),
                 ..Default::default()
             };
             raw_input
@@ -780,17 +924,32 @@ impl App {
                 })
                 .collect();
             let active_tab = active_id.and_then(|id| self.tabs.iter().find(|t| t.id == id));
+            let compare_tab = compare_id.and_then(|id| self.tabs.iter().find(|t| t.id == id));
+            let mut anim_copy = active_tab.map(|t| t.anim_playback.clone());
+            let mut preset_copy = active_tab
+                .map(|t| t.preset.clone())
+                .unwrap_or_else(|| self.preset.clone());
+            let preset_info = PresetSourceInfo {
+                source_path: active_tab.and_then(|t| t.preset_source.as_deref()),
+                matched_override: active_tab.and_then(|t| t.matched_override.as_deref()),
+                customized: active_tab.is_some_and(|t| t.preset_customized),
+            };
 
             let out = self.egui_ctx.run_ui(raw_input, |ui| {
-                let _ = draw_hud(
+                let acts = draw_hud(
                     ui,
                     &mut self.hud,
                     &tab_infos,
+                    compare_id,
                     &mut settings_copy,
-                    &mut self.preset,
+                    &mut preset_copy,
+                    preset_info,
                     active_tab.map(|t| &t.asset),
+                    compare_tab.map(|t| &t.asset),
                     active_tab.map(|t| &t.report),
+                    anim_copy.as_mut(),
                 );
+                shot_viewport_rect = acts.viewport_rect;
             });
             Some(out)
         } else {
@@ -800,13 +959,30 @@ impl App {
         let camera = self.active_camera().clone();
         let active_name = self.active_tab().map(|t| t.asset.name.clone());
 
+        let layout = match (active_id, compare_id) {
+            (Some(lhs), Some(rhs)) => SceneLayout::Split {
+                left_tab_id: lhs,
+                right_tab_id: rhs,
+                viewport: [
+                    shot_viewport_rect.min.x * shot_ppp,
+                    shot_viewport_rect.min.y * shot_ppp,
+                    shot_viewport_rect.width() * shot_ppp,
+                    shot_viewport_rect.height() * shot_ppp,
+                ],
+            },
+            _ => SceneLayout::Single {
+                tab_id: active_id,
+                viewport: None,
+            },
+        };
+
         let Some(renderer) = self.renderer.as_mut() else {
             return Err("renderer is not initialized yet".to_string());
         };
 
         let egui_frame = egui_output.map(|out| (&self.egui_ctx, out, shot_ppp));
         let png_bytes =
-            renderer.capture_png(active_id, out_w, out_h, &camera, settings_copy, egui_frame)?;
+            renderer.capture_png(layout, out_w, out_h, &camera, settings_copy, egui_frame)?;
 
         if let Some(path) = &save_path {
             if let Some(parent) = path.parent()
@@ -834,10 +1010,135 @@ impl App {
         Ok(McpToolOutput::Screenshot { png_bytes, summary })
     }
 
+    fn export_report_card_png(&mut self, path: &Path) -> Result<(), String> {
+        let Some(active_id) = self.active_tab_id else {
+            return Err("No asset loaded to export report card".to_string());
+        };
+        let Some(tab) = self.tabs.iter().find(|t| t.id == active_id) else {
+            return Err("Active tab not found".to_string());
+        };
+
+        let camera = tab.camera.clone();
+        let settings = tab.settings;
+        let logical_size = egui::vec2(
+            CARD_WIDTH_PX as f32 / CARD_PPP,
+            CARD_HEIGHT_PX as f32 / CARD_PPP,
+        );
+        let mut raw_input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, logical_size)),
+            ..Default::default()
+        };
+        raw_input
+            .viewports
+            .entry(egui::ViewportId::ROOT)
+            .or_default()
+            .native_pixels_per_point = Some(CARD_PPP);
+
+        let egui_output = self.egui_ctx.run_ui(raw_input, |ui| {
+            draw_report_card_ui(ui, &tab.asset, &tab.report, settings);
+        });
+
+        let Some(renderer) = self.renderer.as_mut() else {
+            return Err("renderer is not initialized yet".to_string());
+        };
+
+        let layout = SceneLayout::Single {
+            tab_id: Some(active_id),
+            viewport: Some(card_scene_viewport_px()),
+        };
+        let png_bytes = renderer.capture_png(
+            layout,
+            CARD_WIDTH_PX,
+            CARD_HEIGHT_PX,
+            &camera,
+            settings,
+            Some((&self.egui_ctx, egui_output, CARD_PPP)),
+        )?;
+
+        if let Some(parent) = path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            std::fs::create_dir_all(parent)
+                .map_err(|e| format!("failed to create directory {}: {e}", parent.display()))?;
+        }
+        std::fs::write(path, &png_bytes)
+            .map_err(|e| format!("failed to write report card {}: {e}", path.display()))?;
+        Ok(())
+    }
+
+    fn apply_animation_frame(&mut self, tab_id: u64) {
+        let animated_verts = self.tabs.iter().find(|t| t.id == tab_id).and_then(|t| {
+            let anim = t.asset.animation.as_ref()?;
+            Some(anim.compute_animated_vertices(
+                t.anim_playback.clip_index,
+                t.anim_playback.time,
+                &t.asset.primitives,
+            ))
+        });
+        if let (Some(verts), Some(renderer)) = (animated_verts, self.renderer.as_mut()) {
+            renderer.update_animated_geometry(tab_id, &verts);
+        }
+    }
+
     fn render_frame(&mut self) {
         let Some(window) = self.window.as_ref().cloned() else {
             return;
         };
+
+        let now = Instant::now();
+        let dt = now
+            .duration_since(self.last_frame_instant)
+            .as_secs_f32()
+            .min(0.1);
+        self.last_frame_instant = now;
+
+        let mut keep_animating = false;
+
+        // Smooth continuous turntable rotation (pauses while dragging mouse)
+        if self.active_settings().turntable {
+            let dragging = self.left_pressed || self.right_pressed || self.middle_pressed;
+            if !dragging {
+                self.active_camera_mut().yaw += dt * 0.55;
+            }
+            keep_animating = true;
+        }
+
+        // Advance active (and optional comparison) glTF animation playback
+        let mut animated_tabs_to_upload = Vec::new();
+        let visible_ids: Vec<u64> = [self.active_tab_id, self.effective_compare_tab_id()]
+            .into_iter()
+            .flatten()
+            .collect();
+        for tab in &mut self.tabs {
+            if !visible_ids.contains(&tab.id) {
+                continue;
+            }
+            if let Some(anim) = &tab.asset.animation
+                && let Some(clip) = anim.clips.get(tab.anim_playback.clip_index)
+                && tab.anim_playback.playing
+            {
+                let duration = clip.duration;
+                if duration > 0.0 {
+                    tab.anim_playback.time += dt * tab.anim_playback.speed;
+                    if tab.anim_playback.time > duration {
+                        if tab.anim_playback.looping {
+                            tab.anim_playback.time %= duration;
+                        } else {
+                            tab.anim_playback.time = duration;
+                            tab.anim_playback.playing = false;
+                        }
+                    }
+                }
+                animated_tabs_to_upload.push(tab.id);
+                if tab.anim_playback.playing {
+                    keep_animating = true;
+                }
+            }
+        }
+        for tid in animated_tabs_to_upload {
+            self.apply_animation_frame(tid);
+        }
+
         let raw_input = {
             let Some(egui_state) = self.egui_state.as_mut() else {
                 return;
@@ -846,7 +1147,10 @@ impl App {
         };
 
         let active_id = self.active_tab_id;
+        let compare_id = self.effective_compare_tab_id();
         let mut settings_copy = self.active_settings();
+        let mut anim_pb_copy = self.active_tab().map(|t| t.anim_playback.clone());
+        let mut preset_copy = self.active_preset().clone();
         let mut hud_actions = None;
 
         let full_output = {
@@ -861,16 +1165,26 @@ impl App {
                 })
                 .collect();
             let active_tab = active_id.and_then(|id| self.tabs.iter().find(|t| t.id == id));
+            let compare_tab = compare_id.and_then(|id| self.tabs.iter().find(|t| t.id == id));
+            let preset_info = PresetSourceInfo {
+                source_path: active_tab.and_then(|t| t.preset_source.as_deref()),
+                matched_override: active_tab.and_then(|t| t.matched_override.as_deref()),
+                customized: active_tab.is_some_and(|t| t.preset_customized),
+            };
 
             self.egui_ctx.run_ui(raw_input, |ui| {
                 hud_actions = Some(draw_hud(
                     ui,
                     &mut self.hud,
                     &tab_infos,
+                    compare_id,
                     &mut settings_copy,
-                    &mut self.preset,
+                    &mut preset_copy,
+                    preset_info,
                     active_tab.map(|t| &t.asset),
+                    compare_tab.map(|t| &t.asset),
                     active_tab.map(|t| &t.report),
+                    anim_pb_copy.as_mut(),
                 ));
             })
         };
@@ -881,15 +1195,59 @@ impl App {
 
         // Persist any HUD toggle updates back into the active tab
         *self.active_settings_mut() = settings_copy;
+        if let (Some(pb), Some(aid)) = (anim_pb_copy, active_id)
+            && let Some(tab) = self.tabs.iter_mut().find(|t| t.id == aid)
+        {
+            if pb.playing {
+                keep_animating = true;
+            }
+            tab.anim_playback = pb;
+        }
+        if settings_copy.turntable {
+            keep_animating = true;
+        }
 
         let mut needs_extra_redraw = false;
+        let mut viewport_rect = egui::Rect::NOTHING;
         if let Some(actions) = hud_actions {
+            viewport_rect = actions.viewport_rect;
             if let Some(tab_id) = actions.close_tab {
                 let _ = self.close_tab_by_id(tab_id);
                 needs_extra_redraw = true;
             } else if let Some(tab_id) = actions.select_tab {
                 let _ = self.select_tab_by_id(tab_id);
                 needs_extra_redraw = true;
+            }
+            if let Some(cmp_choice) = actions.set_compare_tab {
+                self.compare_tab_id = cmp_choice.filter(|&id| Some(id) != self.active_tab_id);
+                needs_extra_redraw = true;
+            }
+            if actions.animation_scrubbed
+                && let Some(aid) = active_id
+            {
+                self.apply_animation_frame(aid);
+                needs_extra_redraw = true;
+            }
+            if actions.export_report_card {
+                #[cfg(target_os = "macos")]
+                macos::show_export_report_card_dialog();
+                #[cfg(not(target_os = "macos"))]
+                if let Some(tab) = self.active_tab() {
+                    let stem = Path::new(&tab.asset.name)
+                        .file_stem()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or("asset");
+                    let out_path = tab
+                        .asset
+                        .path
+                        .as_deref()
+                        .and_then(Path::parent)
+                        .unwrap_or_else(|| Path::new("."))
+                        .join(format!("{stem}_card.png"));
+                    if let Err(err) = self.export_report_card_png(&out_path) {
+                        self.hud.last_error = Some(format!("Report card export failed: {err}"));
+                    }
+                }
             }
             if actions.reload_active
                 && let Some(path) = self.active_tab().and_then(|t| t.asset.path.clone())
@@ -906,8 +1264,19 @@ impl App {
                     *cam = OrbitCamera::default();
                 }
             }
-            if actions.revalidate {
-                self.revalidate_all_tabs();
+            if actions.reset_preset {
+                self.reset_active_tab_preset();
+                needs_extra_redraw = true;
+            } else if actions.revalidate {
+                if let Some(id) = self.active_tab_id
+                    && let Some(tab) = self.tabs.iter_mut().find(|t| t.id == id)
+                {
+                    tab.preset = preset_copy;
+                    tab.preset_customized = true;
+                } else {
+                    self.preset = preset_copy;
+                }
+                self.revalidate_active_tab();
                 needs_extra_redraw = true;
             }
             if let Some(choice) = actions.license_choice {
@@ -923,13 +1292,35 @@ impl App {
         }
 
         let current_active_id = self.active_tab_id;
+        let current_compare_id = self.effective_compare_tab_id();
         let current_settings = self.active_settings();
         let camera_snapshot = self.active_camera().clone();
         let ppp = window.scale_factor() as f32;
 
+        let layout = match (current_active_id, current_compare_id) {
+            (Some(lhs), Some(rhs))
+                if viewport_rect.width() > 20.0 && viewport_rect.height() > 20.0 =>
+            {
+                SceneLayout::Split {
+                    left_tab_id: lhs,
+                    right_tab_id: rhs,
+                    viewport: [
+                        viewport_rect.min.x * ppp,
+                        viewport_rect.min.y * ppp,
+                        viewport_rect.width() * ppp,
+                        viewport_rect.height() * ppp,
+                    ],
+                }
+            }
+            _ => SceneLayout::Single {
+                tab_id: current_active_id,
+                viewport: None,
+            },
+        };
+
         if let Some(renderer) = self.renderer.as_mut()
             && let Err(err) = renderer.render(
-                current_active_id,
+                layout,
                 &camera_snapshot,
                 current_settings,
                 &self.egui_ctx,
@@ -940,7 +1331,7 @@ impl App {
             eprintln!("render error: {err}");
         }
 
-        if needs_extra_redraw {
+        if needs_extra_redraw || keep_animating {
             window.request_redraw();
         }
     }
@@ -980,7 +1371,9 @@ impl ApplicationHandler<AppEvent> for App {
         #[cfg(target_os = "macos")]
         macos::install_app_icon_and_menus(self.event_proxy.clone(), self.recent.entries());
 
-        let initial = std::mem::take(&mut self.initial_paths);
+        let mut initial = std::mem::take(&mut self.initial_paths);
+        #[cfg(target_os = "macos")]
+        initial.extend(macos::take_pending_open_files());
         for path in initial {
             let _ = self.load_path(&path, true);
         }
@@ -1172,6 +1565,9 @@ impl ApplicationHandler<AppEvent> for App {
                         KeyCode::Digit0 => {
                             self.active_settings_mut().render_mode = RenderMode::Backfaces
                         }
+                        KeyCode::KeyU => {
+                            self.active_settings_mut().render_mode = RenderMode::UvChecker
+                        }
                         KeyCode::KeyW => {
                             let s = self.active_settings_mut();
                             s.show_wireframe = !s.show_wireframe;
@@ -1180,9 +1576,25 @@ impl ApplicationHandler<AppEvent> for App {
                             let s = self.active_settings_mut();
                             s.show_grid = !s.show_grid;
                         }
+                        KeyCode::KeyB => {
+                            let s = self.active_settings_mut();
+                            s.show_bounds = !s.show_bounds;
+                        }
                         KeyCode::KeyO => {
                             let s = self.active_settings_mut();
                             s.show_open_edges = !s.show_open_edges;
+                        }
+                        KeyCode::Space => {
+                            let s = self.active_settings_mut();
+                            s.turntable = !s.turntable;
+                        }
+                        KeyCode::KeyP => {
+                            if let Some(id) = self.active_tab_id
+                                && let Some(tab) = self.tabs.iter_mut().find(|t| t.id == id)
+                                && tab.asset.animation.is_some()
+                            {
+                                tab.anim_playback.playing = !tab.anim_playback.playing;
+                            }
                         }
                         KeyCode::KeyI => {
                             self.hud.show_inspector = !self.hud.show_inspector;
@@ -1263,6 +1675,9 @@ fn main() {
     let event_loop = EventLoop::<AppEvent>::with_user_event()
         .build()
         .expect("failed to create event loop");
+
+    #[cfg(target_os = "macos")]
+    macos::install_finder_open_handler();
 
     let active_port =
         args.mcp_port.and_then(

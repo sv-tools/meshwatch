@@ -1,7 +1,7 @@
 use crate::camera::OrbitCamera;
 use bytemuck::{Pod, Zeroable};
 use egui_wgpu::ScreenDescriptor;
-use mw_core::{LoadedAsset, MaterialInfo, TextureData};
+use mw_core::{BoundingBox, LoadedAsset, MaterialInfo, TextureData, Vertex};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use wgpu::util::DeviceExt;
@@ -22,6 +22,7 @@ pub enum RenderMode {
     Uvs = 7,
     Clay = 8,
     Backfaces = 9,
+    UvChecker = 10,
 }
 
 impl RenderMode {
@@ -33,10 +34,11 @@ impl RenderMode {
         Self::Roughness,
     ];
 
-    pub const DIAGNOSTIC: [Self; 5] = [
+    pub const DIAGNOSTIC: [Self; 6] = [
         Self::Emissive,
         Self::Ao,
         Self::Uvs,
+        Self::UvChecker,
         Self::Clay,
         Self::Backfaces,
     ];
@@ -51,6 +53,7 @@ impl RenderMode {
             Self::Emissive => "Emissive",
             Self::Ao => "AO",
             Self::Uvs => "UVs",
+            Self::UvChecker => "UV Checker",
             Self::Clay => "Clay",
             Self::Backfaces => "Backfaces",
         }
@@ -68,6 +71,7 @@ impl RenderMode {
             Self::Uvs => "8",
             Self::Clay => "9",
             Self::Backfaces => "0",
+            Self::UvChecker => "U",
         }
     }
 
@@ -85,6 +89,7 @@ impl RenderMode {
             Self::Emissive => "emissive",
             Self::Ao => "ao",
             Self::Uvs => "uvs",
+            Self::UvChecker => "uv_checker",
             Self::Clay => "clay",
             Self::Backfaces => "backfaces",
         }
@@ -99,12 +104,114 @@ impl RenderMode {
             "roughness" | "rough" => Ok(Self::Roughness),
             "emissive" | "emit" => Ok(Self::Emissive),
             "ao" | "occlusion" | "ambient_occlusion" => Ok(Self::Ao),
-            "uvs" | "uv" | "uv_checker" => Ok(Self::Uvs),
+            "uvs" | "uv" => Ok(Self::Uvs),
+            "uv_checker" | "uvchecker" | "checker" | "texel_density" => Ok(Self::UvChecker),
             "clay" | "matcap" => Ok(Self::Clay),
             "backfaces" | "backface" | "winding" => Ok(Self::Backfaces),
             other => Err(format!(
-                "unknown render_mode '{other}' (expected: pbr_lit, base_color, normal, metallic, roughness, emissive, ao, uvs, clay, backfaces)"
+                "unknown render_mode '{other}' (expected: pbr_lit, base_color, normal, metallic, roughness, emissive, ao, uvs, uv_checker, clay, backfaces)"
             )),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u32)]
+pub enum LightingPreset {
+    Studio = 0,
+    Rim = 1,
+    Flat = 2,
+}
+
+impl LightingPreset {
+    pub const ALL: [Self; 3] = [Self::Studio, Self::Rim, Self::Flat];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Studio => "Studio",
+            Self::Rim => "Rim",
+            Self::Flat => "Flat",
+        }
+    }
+
+    pub fn as_id(self) -> &'static str {
+        match self {
+            Self::Studio => "studio",
+            Self::Rim => "rim",
+            Self::Flat => "flat",
+        }
+    }
+
+    pub fn from_id(s: &str) -> Result<Self, String> {
+        match s.to_ascii_lowercase().as_str() {
+            "studio" | "default" => Ok(Self::Studio),
+            "rim" | "dramatic" => Ok(Self::Rim),
+            "flat" | "dome" | "even" => Ok(Self::Flat),
+            other => Err(format!(
+                "unknown lighting_preset '{other}' (expected: studio, rim, flat)"
+            )),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u32)]
+pub enum BackgroundPreset {
+    Dark = 0,
+    Gray = 1,
+    Light = 2,
+}
+
+impl BackgroundPreset {
+    pub const ALL: [Self; 3] = [Self::Dark, Self::Gray, Self::Light];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Dark => "Dark",
+            Self::Gray => "Gray",
+            Self::Light => "Light",
+        }
+    }
+
+    pub fn as_id(self) -> &'static str {
+        match self {
+            Self::Dark => "dark",
+            Self::Gray => "gray",
+            Self::Light => "light",
+        }
+    }
+
+    pub fn from_id(s: &str) -> Result<Self, String> {
+        match s.to_ascii_lowercase().as_str() {
+            "dark" | "default" => Ok(Self::Dark),
+            "gray" | "grey" | "neutral" => Ok(Self::Gray),
+            "light" | "bright" | "white" => Ok(Self::Light),
+            other => Err(format!(
+                "unknown background_preset '{other}' (expected: dark, gray, light)"
+            )),
+        }
+    }
+
+    pub fn clear_color(self) -> wgpu::Color {
+        match self {
+            Self::Dark => wgpu::Color {
+                r: 0.055,
+                g: 0.062,
+                b: 0.075,
+                a: 1.0,
+            },
+            Self::Gray => wgpu::Color {
+                r: 0.165,
+                g: 0.175,
+                b: 0.195,
+                a: 1.0,
+            },
+            Self::Light => wgpu::Color {
+                r: 0.68,
+                g: 0.70,
+                b: 0.74,
+                a: 1.0,
+            },
         }
     }
 }
@@ -115,6 +222,10 @@ pub struct ViewSettings {
     pub show_wireframe: bool,
     pub show_grid: bool,
     pub show_open_edges: bool,
+    pub show_bounds: bool,
+    pub lighting_preset: LightingPreset,
+    pub background_preset: BackgroundPreset,
+    pub turntable: bool,
 }
 
 impl Default for ViewSettings {
@@ -124,8 +235,26 @@ impl Default for ViewSettings {
             show_wireframe: false,
             show_grid: true,
             show_open_edges: true,
+            show_bounds: false,
+            lighting_preset: LightingPreset::Studio,
+            background_preset: BackgroundPreset::Dark,
+            turntable: false,
         }
     }
+}
+
+/// Describes single-viewport or synced side-by-side split rendering in physical pixels.
+#[derive(Debug, Clone, Copy)]
+pub enum SceneLayout {
+    Single {
+        tab_id: Option<u64>,
+        viewport: Option<[f32; 4]>,
+    },
+    Split {
+        left_tab_id: u64,
+        right_tab_id: u64,
+        viewport: [f32; 4],
+    },
 }
 
 #[repr(C)]
@@ -150,7 +279,8 @@ struct CameraUniform {
     view_proj: [[f32; 4]; 4],
     camera_pos: [f32; 4],
     render_mode: u32,
-    _pad: [u32; 3],
+    lighting_preset: u32,
+    _pad: [u32; 2],
 }
 
 #[repr(C)]
@@ -174,6 +304,7 @@ struct LineUniform {
 
 struct GpuPrimitive {
     vertex_buffer: wgpu::Buffer,
+    vertex_count: usize,
     index_buffer: wgpu::Buffer,
     index_count: u32,
     material_slot: usize,
@@ -185,6 +316,8 @@ struct GpuScene {
     material_bind_groups: Vec<wgpu::BindGroup>,
     wireframe_buffer: Option<(wgpu::Buffer, u32)>,
     open_edges_buffer: Option<(wgpu::Buffer, u32)>,
+    non_manifold_edges_buffer: Option<(wgpu::Buffer, u32)>,
+    bounds_buffer: Option<(wgpu::Buffer, u32)>,
 }
 
 pub struct Renderer {
@@ -269,7 +402,8 @@ impl Renderer {
                 view_proj: glam::Mat4::IDENTITY.to_cols_array_2d(),
                 camera_pos: [0.0, 1.0, 3.0, 1.0],
                 render_mode: 0,
-                _pad: [0; 3],
+                lighting_preset: 0,
+                _pad: [0; 2],
             }),
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
         });
@@ -561,7 +695,7 @@ impl Renderer {
                 .create_buffer_init(&wgpu::util::BufferInitDescriptor {
                     label: Some("mesh-vb"),
                     contents: bytemuck::cast_slice(&gpu_verts),
-                    usage: wgpu::BufferUsages::VERTEX,
+                    usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
                 });
             let index_buffer = self
                 .device
@@ -580,6 +714,7 @@ impl Renderer {
 
             primitives.push(GpuPrimitive {
                 vertex_buffer,
+                vertex_count: gpu_verts.len(),
                 index_buffer,
                 index_count: prim.indices.len() as u32,
                 material_slot,
@@ -655,6 +790,53 @@ impl Renderer {
             Some((buf, open_edge_verts.len() as u32))
         };
 
+        let non_manifold_verts: Vec<LineVertex> = asset
+            .metrics
+            .topology
+            .non_manifold_edge_segments
+            .iter()
+            .flat_map(|&(a, b)| {
+                let col = [1.0, 0.78, 0.12, 1.0];
+                [
+                    LineVertex {
+                        position: a,
+                        color: col,
+                    },
+                    LineVertex {
+                        position: b,
+                        color: col,
+                    },
+                ]
+            })
+            .collect();
+
+        let non_manifold_edges_buffer = if non_manifold_verts.is_empty() {
+            None
+        } else {
+            let buf = self
+                .device
+                .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                    label: Some("non-manifold-edges-vb"),
+                    contents: bytemuck::cast_slice(&non_manifold_verts),
+                    usage: wgpu::BufferUsages::VERTEX,
+                });
+            Some((buf, non_manifold_verts.len() as u32))
+        };
+
+        let bounds_verts = build_bounds_vertices(asset.metrics.bounds);
+        let bounds_buffer = if bounds_verts.is_empty() {
+            None
+        } else {
+            let buf = self
+                .device
+                .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                    label: Some("bounds-vb"),
+                    contents: bytemuck::cast_slice(&bounds_verts),
+                    usage: wgpu::BufferUsages::VERTEX,
+                });
+            Some((buf, bounds_verts.len() as u32))
+        };
+
         self.scenes.insert(
             tab_id,
             GpuScene {
@@ -662,8 +844,33 @@ impl Renderer {
                 material_bind_groups,
                 wireframe_buffer,
                 open_edges_buffer,
+                non_manifold_edges_buffer,
+                bounds_buffer,
             },
         );
+    }
+
+    /// Streams updated animated vertices into an existing tab's GPU vertex buffers without reallocation.
+    pub fn update_animated_geometry(&mut self, tab_id: u64, animated_vertices: &[Vec<Vertex>]) {
+        let Some(scene) = self.scenes.get(&tab_id) else {
+            return;
+        };
+        for (prim, verts) in scene.primitives.iter().zip(animated_vertices.iter()) {
+            if verts.len() != prim.vertex_count {
+                continue;
+            }
+            let gpu_verts: Vec<GpuVertex> = verts
+                .iter()
+                .map(|v| GpuVertex {
+                    position: v.position,
+                    normal: v.normal,
+                    tangent: v.tangent,
+                    uv: v.uv,
+                })
+                .collect();
+            self.queue
+                .write_buffer(&prim.vertex_buffer, 0, bytemuck::cast_slice(&gpu_verts));
+        }
     }
 
     pub fn remove_scene(&mut self, tab_id: u64) {
@@ -778,7 +985,7 @@ impl Renderer {
 
     pub fn render(
         &mut self,
-        active_tab_id: Option<u64>,
+        layout: SceneLayout,
         camera: &OrbitCamera,
         settings: ViewSettings,
         egui_ctx: &egui::Context,
@@ -823,7 +1030,7 @@ impl Renderer {
             .texture
             .create_view(&wgpu::TextureViewDescriptor::default());
 
-        let aspect = self.config.width as f32 / self.config.height.max(1) as f32;
+        let aspect = aspect_for_layout(layout, self.config.width, self.config.height);
         self.write_frame_uniforms(camera, settings, aspect);
 
         let mut encoder = self
@@ -836,7 +1043,9 @@ impl Renderer {
             &mut encoder,
             &view,
             &self.depth_view,
-            active_tab_id,
+            self.config.width,
+            self.config.height,
+            layout,
             settings,
         );
 
@@ -866,10 +1075,11 @@ impl Renderer {
         Ok(())
     }
 
-    /// Renders the current viewport (optionally including the egui HUD) offscreen and encodes PNG bytes.
+    /// Renders the current viewport (optionally including an egui HUD or report card) offscreen and encodes PNG bytes.
+    #[allow(clippy::too_many_arguments)]
     pub fn capture_png(
         &mut self,
-        active_tab_id: Option<u64>,
+        layout: SceneLayout,
         width: u32,
         height: u32,
         camera: &OrbitCamera,
@@ -896,7 +1106,7 @@ impl Renderer {
         let color_view = color_tex.create_view(&wgpu::TextureViewDescriptor::default());
         let depth_view = create_depth_view(&self.device, width, height);
 
-        let aspect = width as f32 / height.max(1) as f32;
+        let aspect = aspect_for_layout(layout, width, height);
         self.write_frame_uniforms(camera, settings, aspect);
 
         let mut encoder = self
@@ -909,7 +1119,9 @@ impl Renderer {
             &mut encoder,
             &color_view,
             &depth_view,
-            active_tab_id,
+            width,
+            height,
+            layout,
             settings,
         );
 
@@ -1026,7 +1238,8 @@ impl Renderer {
                 view_proj,
                 camera_pos: [eye.x, eye.y, eye.z, 1.0],
                 render_mode: settings.render_mode as u32,
-                _pad: [0; 3],
+                lighting_preset: settings.lighting_preset as u32,
+                _pad: [0; 2],
             }),
         );
         self.queue.write_buffer(
@@ -1049,12 +1262,15 @@ impl Renderer {
         );
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn encode_scene_pass(
         &self,
         encoder: &mut wgpu::CommandEncoder,
         color_view: &wgpu::TextureView,
         depth_view: &wgpu::TextureView,
-        active_tab_id: Option<u64>,
+        target_w: u32,
+        target_h: u32,
+        layout: SceneLayout,
         settings: ViewSettings,
     ) {
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -1063,12 +1279,7 @@ impl Renderer {
                 view: color_view,
                 resolve_target: None,
                 ops: wgpu::Operations {
-                    load: wgpu::LoadOp::Clear(wgpu::Color {
-                        r: 0.055,
-                        g: 0.062,
-                        b: 0.075,
-                        a: 1.0,
-                    }),
+                    load: wgpu::LoadOp::Clear(settings.background_preset.clear_color()),
                     store: wgpu::StoreOp::Store,
                 },
                 depth_slice: None,
@@ -1086,6 +1297,52 @@ impl Renderer {
             multiview_mask: None,
         });
 
+        match layout {
+            SceneLayout::Single { tab_id, viewport } => {
+                if let Some(vp) = viewport
+                    && let Some((x, y, w, h)) = clamp_viewport(vp, target_w, target_h)
+                {
+                    pass.set_viewport(x as f32, y as f32, w as f32, h as f32, 0.0, 1.0);
+                    pass.set_scissor_rect(x, y, w, h);
+                }
+                self.draw_scene_contents(&mut pass, tab_id, settings);
+            }
+            SceneLayout::Split {
+                left_tab_id,
+                right_tab_id,
+                viewport,
+            } => {
+                if let Some((x, y, w, h)) = clamp_viewport(viewport, target_w, target_h)
+                    && w >= 4
+                {
+                    let half_w = w / 2;
+                    let right_w = w - half_w;
+
+                    pass.set_viewport(x as f32, y as f32, half_w as f32, h as f32, 0.0, 1.0);
+                    pass.set_scissor_rect(x, y, half_w, h);
+                    self.draw_scene_contents(&mut pass, Some(left_tab_id), settings);
+
+                    pass.set_viewport(
+                        (x + half_w) as f32,
+                        y as f32,
+                        right_w as f32,
+                        h as f32,
+                        0.0,
+                        1.0,
+                    );
+                    pass.set_scissor_rect(x + half_w, y, right_w, h);
+                    self.draw_scene_contents(&mut pass, Some(right_tab_id), settings);
+                }
+            }
+        }
+    }
+
+    fn draw_scene_contents(
+        &self,
+        pass: &mut wgpu::RenderPass<'_>,
+        tab_id: Option<u64>,
+        settings: ViewSettings,
+    ) {
         if settings.show_grid {
             pass.set_pipeline(&self.line_pipeline);
             pass.set_bind_group(0, &self.grid_bind_group, &[]);
@@ -1093,7 +1350,7 @@ impl Renderer {
             pass.draw(0..self.grid_vertex_count, 0..1);
         }
 
-        if let Some(scene) = active_tab_id.and_then(|id| self.scenes.get(&id)) {
+        if let Some(scene) = tab_id.and_then(|id| self.scenes.get(&id)) {
             let force_double_sided = settings.render_mode == RenderMode::Backfaces;
             for prim in &scene.primitives {
                 let pipeline = if prim.double_sided || force_double_sided {
@@ -1118,13 +1375,28 @@ impl Renderer {
                 pass.draw(0..*count, 0..1);
             }
 
-            if settings.show_open_edges
-                && let Some((buf, count)) = &scene.open_edges_buffer
+            if settings.show_bounds
+                && let Some((buf, count)) = &scene.bounds_buffer
             {
                 pass.set_pipeline(&self.line_pipeline);
                 pass.set_bind_group(0, &self.overlay_bind_group, &[]);
                 pass.set_vertex_buffer(0, buf.slice(..));
                 pass.draw(0..*count, 0..1);
+            }
+
+            if settings.show_open_edges {
+                if let Some((buf, count)) = &scene.open_edges_buffer {
+                    pass.set_pipeline(&self.line_pipeline);
+                    pass.set_bind_group(0, &self.overlay_bind_group, &[]);
+                    pass.set_vertex_buffer(0, buf.slice(..));
+                    pass.draw(0..*count, 0..1);
+                }
+                if let Some((buf, count)) = &scene.non_manifold_edges_buffer {
+                    pass.set_pipeline(&self.line_pipeline);
+                    pass.set_bind_group(0, &self.overlay_bind_group, &[]);
+                    pass.set_vertex_buffer(0, buf.slice(..));
+                    pass.draw(0..*count, 0..1);
+                }
             }
         }
     }
@@ -1423,6 +1695,105 @@ fn create_line_pipeline(
     })
 }
 
+fn aspect_for_layout(layout: SceneLayout, target_w: u32, target_h: u32) -> f32 {
+    match layout {
+        SceneLayout::Single {
+            viewport: Some([_, _, w, h]),
+            ..
+        } => w.max(1.0) / h.max(1.0),
+        SceneLayout::Single { viewport: None, .. } => (target_w as f32) / (target_h.max(1) as f32),
+        SceneLayout::Split {
+            viewport: [_, _, w, h],
+            ..
+        } => (w * 0.5).max(1.0) / h.max(1.0),
+    }
+}
+
+fn clamp_viewport(vp: [f32; 4], target_w: u32, target_h: u32) -> Option<(u32, u32, u32, u32)> {
+    let x = vp[0].max(0.0).round() as u32;
+    let y = vp[1].max(0.0).round() as u32;
+    if x >= target_w || y >= target_h {
+        return None;
+    }
+    let max_w = target_w - x;
+    let max_h = target_h - y;
+    let w = (vp[2].max(0.0).round() as u32).min(max_w);
+    let h = (vp[3].max(0.0).round() as u32).min(max_h);
+    if w == 0 || h == 0 {
+        return None;
+    }
+    Some((x, y, w, h))
+}
+
+/// Builds 3D bounding-box wireframe edges plus an optional floor projection at Y=0 when off-floor.
+fn build_bounds_vertices(bounds: BoundingBox) -> Vec<LineVertex> {
+    if !bounds.is_valid() {
+        return Vec::new();
+    }
+    let min = bounds.min;
+    let max = bounds.max;
+    let c = [
+        [min.x, min.y, min.z], // 0
+        [max.x, min.y, min.z], // 1
+        [max.x, max.y, min.z], // 2
+        [min.x, max.y, min.z], // 3
+        [min.x, min.y, max.z], // 4
+        [max.x, min.y, max.z], // 5
+        [max.x, max.y, max.z], // 6
+        [min.x, max.y, max.z], // 7
+    ];
+    let box_col = [0.28, 0.90, 0.65, 0.92];
+    let edges = [
+        (0, 1),
+        (1, 2),
+        (2, 3),
+        (3, 0),
+        (4, 5),
+        (5, 6),
+        (6, 7),
+        (7, 4),
+        (0, 4),
+        (1, 5),
+        (2, 6),
+        (3, 7),
+    ];
+
+    let mut verts = Vec::with_capacity(32);
+    for (a, b) in edges {
+        verts.push(LineVertex {
+            position: c[a],
+            color: box_col,
+        });
+        verts.push(LineVertex {
+            position: c[b],
+            color: box_col,
+        });
+    }
+
+    // If asset bottom doesn't rest near Y=0, draw a subtle amber floor projection rectangle at Y=0.
+    if min.y.abs() > 0.005 {
+        let floor_col = [0.95, 0.72, 0.25, 0.55];
+        let f = [
+            [min.x, 0.003, min.z],
+            [max.x, 0.003, min.z],
+            [max.x, 0.003, max.z],
+            [min.x, 0.003, max.z],
+        ];
+        for (a, b) in [(0, 1), (1, 2), (2, 3), (3, 0)] {
+            verts.push(LineVertex {
+                position: f[a],
+                color: floor_col,
+            });
+            verts.push(LineVertex {
+                position: f[b],
+                color: floor_col,
+            });
+        }
+    }
+
+    verts
+}
+
 /// Builds a 10m x 10m floor grid (1m spacing) with XYZ orientation axes (+Z arrow).
 fn build_grid_vertices() -> Vec<LineVertex> {
     let mut verts = Vec::new();
@@ -1637,5 +2008,46 @@ mod tests {
 
         let err = pollster::block_on(scope.pop());
         assert!(err.is_none(), "wgpu validation error: {err:?}");
+    }
+
+    #[test]
+    fn render_modes_and_presets_roundtrip_ids() {
+        assert_eq!(
+            RenderMode::from_id("uv_checker").unwrap(),
+            RenderMode::UvChecker
+        );
+        assert_eq!(RenderMode::UvChecker.as_id(), "uv_checker");
+        assert!(RenderMode::UvChecker.is_diagnostic());
+
+        for preset in LightingPreset::ALL {
+            assert_eq!(LightingPreset::from_id(preset.as_id()).unwrap(), preset);
+        }
+        for bg in BackgroundPreset::ALL {
+            assert_eq!(BackgroundPreset::from_id(bg.as_id()).unwrap(), bg);
+        }
+
+        // Split viewport computes half-width aspect ratio
+        let split_aspect = aspect_for_layout(
+            SceneLayout::Split {
+                left_tab_id: 1,
+                right_tab_id: 2,
+                viewport: [0.0, 0.0, 1000.0, 500.0],
+            },
+            1280,
+            800,
+        );
+        assert!((split_aspect - 1.0).abs() < 1e-5);
+
+        // Grounded AABB emits 12 edges (24 line verts); floating AABB also emits 4 floor footprint edges (32 verts)
+        let grounded = BoundingBox {
+            min: glam::Vec3::new(-0.5, 0.0, -0.5),
+            max: glam::Vec3::new(0.5, 1.0, 0.5),
+        };
+        assert_eq!(build_bounds_vertices(grounded).len(), 24);
+        let floating = BoundingBox {
+            min: glam::Vec3::new(-0.5, 0.5, -0.5),
+            max: glam::Vec3::new(0.5, 1.5, 0.5),
+        };
+        assert_eq!(build_bounds_vertices(floating).len(), 32);
     }
 }

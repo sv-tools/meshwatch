@@ -1,14 +1,24 @@
 pub mod about;
+pub mod animation;
 pub mod asset;
+pub mod config;
 pub mod export;
 pub mod loader;
 pub mod preset;
 pub mod topology;
 pub mod validator;
 
+pub use animation::{
+    AnimationChannel, AnimationClip, AnimationData, ChannelProperty, Interpolation,
+    PrimitiveAnimationBinding, SceneNode, SkinData,
+};
 pub use asset::{
-    AssetMetrics, BoundingBox, LoadedAsset, MaterialInfo, MeshPrimitive, TextureData, TextureUsage,
-    TopologyStats, Vertex,
+    AssetMetrics, BoundingBox, LoadedAsset, MaterialInfo, MemoryFootprint, MeshPrimitive,
+    PivotMetrics, TextureData, TextureUsage, TopologyStats, Vertex, format_bytes,
+};
+pub use config::{
+    PROJECT_CONFIG_FILENAME, ResolvedPreset, find_project_config, glob_match,
+    resolve_preset_for_asset,
 };
 pub use export::{
     ExportError, ExportFormat, encode_glb_bytes, export_asset, export_glb, export_obj, export_ply,

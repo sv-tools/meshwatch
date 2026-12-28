@@ -1,8 +1,9 @@
 use crate::license::LicenseChoice;
-use crate::renderer::{RenderMode, ViewSettings};
+use crate::renderer::{BackgroundPreset, LightingPreset, RenderMode, ViewSettings};
 use egui::{Align2, Color32, CornerRadius, Frame, Margin, RichText, Stroke};
 use mw_core::{
     CheckResult, CheckStatus, LoadedAsset, TextureUsage, ValidationPreset, ValidationReport,
+    format_bytes,
 };
 
 pub struct TabInfo<'a> {
@@ -12,14 +13,47 @@ pub struct TabInfo<'a> {
     pub active: bool,
 }
 
+#[derive(Debug, Clone)]
+pub struct AnimationPlayback {
+    pub playing: bool,
+    pub clip_index: usize,
+    pub time: f32,
+    pub speed: f32,
+    pub looping: bool,
+}
+
+impl Default for AnimationPlayback {
+    fn default() -> Self {
+        Self {
+            playing: true,
+            clip_index: 0,
+            time: 0.0,
+            speed: 1.0,
+            looping: true,
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+pub struct PresetSourceInfo<'a> {
+    pub source_path: Option<&'a std::path::Path>,
+    pub matched_override: Option<&'a str>,
+    pub customized: bool,
+}
+
 pub struct HudActions {
     pub reset_camera: bool,
     pub reload_active: bool,
     pub revalidate: bool,
+    pub reset_preset: bool,
     pub select_tab: Option<u64>,
     pub close_tab: Option<u64>,
+    pub set_compare_tab: Option<Option<u64>>,
+    pub export_report_card: bool,
+    pub animation_scrubbed: bool,
     pub license_choice: Option<LicenseChoice>,
     pub hot_reload_toggled: Option<bool>,
+    pub viewport_rect: egui::Rect,
 }
 
 pub struct HudState {
@@ -52,23 +86,33 @@ impl Default for HudState {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn draw_hud(
     ui: &mut egui::Ui,
     hud: &mut HudState,
     tabs: &[TabInfo<'_>],
+    compare_tab_id: Option<u64>,
     settings: &mut ViewSettings,
     preset: &mut ValidationPreset,
+    preset_info: PresetSourceInfo<'_>,
     asset: Option<&LoadedAsset>,
+    compare_asset: Option<&LoadedAsset>,
     report: Option<&ValidationReport>,
+    anim_playback: Option<&mut AnimationPlayback>,
 ) -> HudActions {
     let mut actions = HudActions {
         reset_camera: false,
         reload_active: false,
         revalidate: false,
+        reset_preset: false,
         select_tab: None,
         close_tab: None,
+        set_compare_tab: None,
+        export_report_card: false,
+        animation_scrubbed: false,
         license_choice: None,
         hot_reload_toggled: None,
+        viewport_rect: ui.max_rect(),
     };
 
     if hud.copied_notice_frames > 0 {
@@ -129,13 +173,66 @@ pub fn draw_hud(
                 ui.separator();
                 ui.toggle_value(&mut settings.show_wireframe, "Wireframe");
                 ui.toggle_value(&mut settings.show_grid, "Grid");
+                ui.toggle_value(&mut settings.show_bounds, "Bounds")
+                    .on_hover_text("Toggle 3D bounding box & floor footprint (B)");
 
-                if let Some(a) = asset
-                    && a.metrics.topology.open_edge_count > 0
-                {
-                    let label = format!("Open Edges ({})", a.metrics.topology.open_edge_count);
-                    ui.toggle_value(&mut settings.show_open_edges, label);
+                if let Some(a) = asset {
+                    let open = a.metrics.topology.open_edge_count;
+                    let nm = a.metrics.topology.non_manifold_edge_count;
+                    if open > 0 || nm > 0 {
+                        let label = match (open > 0, nm > 0) {
+                            (true, true) => format!("Edges ({open} open, {nm} NM)"),
+                            (true, false) => format!("Open Edges ({open})"),
+                            (false, true) => format!("Non-Manifold ({nm})"),
+                            (false, false) => unreachable!(),
+                        };
+                        ui.toggle_value(&mut settings.show_open_edges, label)
+                            .on_hover_text(
+                                "Highlight topology issues (O): Red = open boundary edges, Amber = non-manifold edges",
+                            );
+                    }
                 }
+
+                ui.separator();
+
+                egui::ComboBox::from_id_salt("lighting_preset_picker")
+                    .selected_text(
+                        RichText::new(format!("Light: {}", settings.lighting_preset.label()))
+                            .size(11.5)
+                            .color(Color32::from_rgb(198, 208, 222)),
+                    )
+                    .width(96.0)
+                    .show_ui(ui, |ui| {
+                        for lp in LightingPreset::ALL {
+                            if ui
+                                .selectable_label(settings.lighting_preset == lp, lp.label())
+                                .clicked()
+                            {
+                                settings.lighting_preset = lp;
+                            }
+                        }
+                    });
+
+                egui::ComboBox::from_id_salt("background_preset_picker")
+                    .selected_text(
+                        RichText::new(format!("BG: {}", settings.background_preset.label()))
+                            .size(11.5)
+                            .color(Color32::from_rgb(198, 208, 222)),
+                    )
+                    .width(78.0)
+                    .show_ui(ui, |ui| {
+                        for bg in BackgroundPreset::ALL {
+                            if ui
+                                .selectable_label(settings.background_preset == bg, bg.label())
+                                .clicked()
+                            {
+                                settings.background_preset = bg;
+                            }
+                        }
+                    });
+
+                ui.toggle_value(&mut settings.turntable, "Turntable")
+                    .on_hover_text("Continuous yaw spin (Space) — pauses while dragging");
 
                 if ui.button("Frame (R)").clicked() {
                     actions.reset_camera = true;
@@ -172,7 +269,7 @@ pub fn draw_hud(
             });
         });
 
-    // Multi-file tab bar
+    // Multi-file tab bar (+ Side-by-Side Compare selector when 2+ tabs are open)
     if !tabs.is_empty() {
         egui::Panel::top("tab_bar")
             .frame(
@@ -182,77 +279,153 @@ pub fn draw_hud(
                     .stroke(Stroke::new(1.0, Color32::from_rgb(34, 39, 50))),
             )
             .show(ui, |ui| {
-                egui::ScrollArea::horizontal()
-                    .id_salt("tab_bar_scroll")
-                    .show(ui, |ui| {
-                        ui.horizontal(|ui| {
-                            ui.spacing_mut().item_spacing.x = 4.0;
-                            for tab in tabs {
-                                let (bg, border, text_col) = if tab.active {
-                                    (
-                                        Color32::from_rgb(33, 40, 54),
-                                        Stroke::new(1.0, Color32::from_rgb(76, 134, 198)),
-                                        Color32::from_rgb(236, 241, 248),
-                                    )
-                                } else {
-                                    (
-                                        Color32::from_rgb(21, 24, 32),
-                                        Stroke::new(1.0, Color32::from_rgb(38, 44, 56)),
-                                        Color32::from_rgb(156, 168, 185),
-                                    )
-                                };
+                ui.horizontal(|ui| {
+                    let compare_reserve = if tabs.len() >= 2 { 196.0 } else { 0.0 };
+                    let tabs_width = (ui.available_width() - compare_reserve).max(120.0);
 
-                                Frame::new()
-                                    .fill(bg)
-                                    .stroke(border)
-                                    .corner_radius(CornerRadius::same(5))
-                                    .inner_margin(Margin::symmetric(8, 3))
-                                    .show(ui, |ui| {
-                                        ui.horizontal(|ui| {
-                                            ui.spacing_mut().item_spacing.x = 6.0;
-                                            let dot_color = status_dot_color(tab.status);
-                                            let (dot_rect, _) = ui.allocate_exact_size(
-                                                egui::vec2(7.0, 7.0),
-                                                egui::Sense::hover(),
-                                            );
-                                            ui.painter().circle_filled(
-                                                dot_rect.center(),
-                                                3.5,
-                                                dot_color,
-                                            );
-
-                                            let title_resp = ui.add(
-                                                egui::Button::new(
-                                                    RichText::new(tab.title)
-                                                        .size(12.5)
-                                                        .color(text_col),
+                    ui.allocate_ui_with_layout(
+                        egui::vec2(tabs_width, 24.0),
+                        egui::Layout::left_to_right(egui::Align::Center),
+                        |ui| {
+                            egui::ScrollArea::horizontal()
+                                .id_salt("tab_bar_scroll")
+                                .show(ui, |ui| {
+                                    ui.horizontal(|ui| {
+                                        ui.spacing_mut().item_spacing.x = 4.0;
+                                        for tab in tabs {
+                                            let is_compare = compare_tab_id == Some(tab.id);
+                                            let (bg, border, text_col) = if tab.active {
+                                                (
+                                                    Color32::from_rgb(33, 40, 54),
+                                                    Stroke::new(
+                                                        1.0,
+                                                        Color32::from_rgb(76, 134, 198),
+                                                    ),
+                                                    Color32::from_rgb(236, 241, 248),
                                                 )
-                                                .frame(false),
-                                            );
-                                            if title_resp.clicked() {
-                                                actions.select_tab = Some(tab.id);
-                                            }
-                                            if title_resp.middle_clicked() {
-                                                actions.close_tab = Some(tab.id);
-                                            }
-
-                                            let close_resp = ui.add(
-                                                egui::Button::new(
-                                                    RichText::new("×")
-                                                        .size(13.0)
-                                                        .color(Color32::from_rgb(138, 148, 166)),
+                                            } else if is_compare {
+                                                (
+                                                    Color32::from_rgb(30, 38, 46),
+                                                    Stroke::new(
+                                                        1.0,
+                                                        Color32::from_rgb(92, 182, 152),
+                                                    ),
+                                                    Color32::from_rgb(212, 236, 224),
                                                 )
-                                                .frame(false),
-                                            );
-                                            if close_resp.clicked() {
-                                                actions.close_tab = Some(tab.id);
-                                            }
-                                        });
+                                            } else {
+                                                (
+                                                    Color32::from_rgb(21, 24, 32),
+                                                    Stroke::new(1.0, Color32::from_rgb(38, 44, 56)),
+                                                    Color32::from_rgb(156, 168, 185),
+                                                )
+                                            };
+
+                                            Frame::new()
+                                                .fill(bg)
+                                                .stroke(border)
+                                                .corner_radius(CornerRadius::same(5))
+                                                .inner_margin(Margin::symmetric(8, 3))
+                                                .show(ui, |ui| {
+                                                    ui.horizontal(|ui| {
+                                                        ui.spacing_mut().item_spacing.x = 6.0;
+                                                        let dot_color =
+                                                            status_dot_color(tab.status);
+                                                        let (dot_rect, _) = ui.allocate_exact_size(
+                                                            egui::vec2(7.0, 7.0),
+                                                            egui::Sense::hover(),
+                                                        );
+                                                        ui.painter().circle_filled(
+                                                            dot_rect.center(),
+                                                            3.5,
+                                                            dot_color,
+                                                        );
+
+                                                        let title_resp = ui.add(
+                                                            egui::Button::new(
+                                                                RichText::new(tab.title)
+                                                                    .size(12.5)
+                                                                    .color(text_col),
+                                                            )
+                                                            .frame(false),
+                                                        );
+                                                        if title_resp.clicked() {
+                                                            actions.select_tab = Some(tab.id);
+                                                        }
+                                                        if title_resp.middle_clicked() {
+                                                            actions.close_tab = Some(tab.id);
+                                                        }
+
+                                                        let close_resp = ui.add(
+                                                            egui::Button::new(
+                                                                RichText::new("×")
+                                                                    .size(13.0)
+                                                                    .color(Color32::from_rgb(
+                                                                        138, 148, 166,
+                                                                    )),
+                                                            )
+                                                            .frame(false),
+                                                        );
+                                                        if close_resp.clicked() {
+                                                            actions.close_tab = Some(tab.id);
+                                                        }
+                                                    });
+                                                });
+                                        }
                                     });
-                            }
+                                });
+                        },
+                    );
+
+                    if tabs.len() >= 2 {
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            let selected_label = compare_tab_id
+                                .and_then(|cid| tabs.iter().find(|t| t.id == cid))
+                                .map(|t| format!("vs {}", t.title))
+                                .unwrap_or_else(|| "Compare: Off".to_string());
+
+                            egui::ComboBox::from_id_salt("compare_tab_picker")
+                                .selected_text(RichText::new(selected_label).size(11.5).color(
+                                    if compare_tab_id.is_some() {
+                                        Color32::from_rgb(122, 232, 184)
+                                    } else {
+                                        Color32::from_rgb(164, 176, 194)
+                                    },
+                                ))
+                                .width(170.0)
+                                .show_ui(ui, |ui| {
+                                    if ui
+                                        .selectable_label(
+                                            compare_tab_id.is_none(),
+                                            "Off (Single View)",
+                                        )
+                                        .clicked()
+                                    {
+                                        actions.set_compare_tab = Some(None);
+                                    }
+                                    for tab in tabs.iter().filter(|t| !t.active) {
+                                        if ui
+                                            .selectable_label(
+                                                compare_tab_id == Some(tab.id),
+                                                tab.title,
+                                            )
+                                            .clicked()
+                                        {
+                                            actions.set_compare_tab = Some(Some(tab.id));
+                                        }
+                                    }
+                                });
                         });
-                    });
+                    }
+                });
             });
+    }
+
+    // Bottom animation playback bar (shown only when active asset has animation clips)
+    if let (Some(a), Some(pb)) = (asset, anim_playback)
+        && let Some(anim) = &a.animation
+        && !anim.clips.is_empty()
+    {
+        draw_animation_bar(ui, anim, pb, &mut actions);
     }
 
     // Right collapsible inspector & validation panel
@@ -288,7 +461,7 @@ pub fn draw_hud(
                         ui.label("Drag and drop any .glb or .gltf file into this window.");
                         ui.add_space(8.0);
                         ui.label(
-                            RichText::new("Controls:\n• Left Drag: Orbit\n• Right / Shift+Left Drag: Pan\n• Scroll: Zoom\n• 1–5: PBR Channels | 6–0: Emissive, AO, UVs, Clay, Backfaces\n• W: Wireframe | G: Grid | O: Open Edges | I: Inspector\n• R: Frame | Cmd+R: Reload | [/]: Tabs")
+                            RichText::new("Controls:\n• Left Drag: Orbit\n• Right / Shift+Left Drag: Pan\n• Scroll: Zoom\n• 1–5: PBR Channels | 6–0, U: Diagnostic & UV Checker\n• W: Wireframe | G: Grid | B: Bounds | O: Edges | Space: Turntable\n• I: Inspector | R: Frame | Cmd+R: Reload | [/]: Tabs")
                                 .small()
                                 .color(Color32::from_rgb(150, 160, 175)),
                         );
@@ -301,7 +474,7 @@ pub fn draw_hud(
                     ui.add_space(8.0);
 
                     // 2. Budget Rules at Top (collapsed by default, showing active limits inline)
-                    draw_budget_rules_section(ui, hud, preset, &mut actions);
+                    draw_budget_rules_section(ui, hud, preset, preset_info, &mut actions);
 
                     ui.add_space(8.0);
                     ui.separator();
@@ -320,6 +493,15 @@ pub fn draw_hud(
                     draw_textures_section(ui, asset, preset, settings);
                 });
             });
+    }
+
+    // Capture the remaining central 3D viewport area after top/bottom/right panels
+    let viewport_rect = ui.available_rect_before_wrap();
+    actions.viewport_rect = viewport_rect;
+
+    // Synced Side-by-Side / LOD Comparison divider + live delta overlay
+    if let (Some(lhs), Some(rhs)) = (asset, compare_asset) {
+        draw_comparison_overlay(ui, viewport_rect, lhs, rhs, &mut actions);
     }
 
     // Center hint when no asset is loaded
@@ -523,6 +705,13 @@ fn draw_kpi_summary(
                 .color(Color32::from_rgb(232, 238, 246)),
         );
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            if ui
+                .small_button("Card")
+                .on_hover_text("Export shareable Validation Report Card (.png)")
+                .clicked()
+            {
+                actions.export_report_card = true;
+            }
             let copy_label = if hud.copied_notice_frames > 0 {
                 "Copied"
             } else {
@@ -558,8 +747,19 @@ fn draw_kpi_summary(
             ui.set_width(ui.available_width());
             let edge_color = if m.topology.open_edge_count > 0 {
                 Color32::from_rgb(255, 138, 138)
+            } else if m.topology.non_manifold_edge_count > 0 {
+                Color32::from_rgb(245, 198, 86)
             } else {
                 Color32::from_rgb(134, 235, 170)
+            };
+            let edge_val = if m.topology.non_manifold_edge_count > 0 {
+                format!(
+                    "{} open · {} NM",
+                    format_int(m.topology.open_edge_count),
+                    format_int(m.topology.non_manifold_edge_count)
+                )
+            } else {
+                format_int(m.topology.open_edge_count)
             };
             let tex_val = if m.texture_count > 0 {
                 format!(
@@ -569,6 +769,17 @@ fn draw_kpi_summary(
                 )
             } else {
                 "0".to_string()
+            };
+            let floor_y = m.pivot.floor_offset_y;
+            let floor_color = if floor_y.abs() <= 0.01 {
+                Color32::from_rgb(134, 235, 170)
+            } else {
+                Color32::from_rgb(245, 198, 86)
+            };
+            let floor_val = if floor_y.abs() <= 0.005 {
+                "Y 0.00 m (grounded)".to_string()
+            } else {
+                format!("Y {floor_y:+.2} m")
             };
 
             ui.columns(2, |cols| {
@@ -592,6 +803,18 @@ fn draw_kpi_summary(
                     &format!("{}", m.material_count),
                     Color32::from_rgb(210, 218, 230),
                 );
+                cols[0].add_space(5.0);
+                kpi_cell(
+                    &mut cols[0],
+                    "EST. VRAM",
+                    &format_bytes(m.vram.total_vram_bytes),
+                    Color32::from_rgb(138, 206, 255),
+                )
+                .on_hover_text(format!(
+                    "Geometry: {} | Textures (incl. mipmaps): {}",
+                    format_bytes(m.vram.geometry_bytes),
+                    format_bytes(m.vram.texture_bytes)
+                ));
 
                 kpi_cell(
                     &mut cols[1],
@@ -604,12 +827,7 @@ fn draw_kpi_summary(
                     Color32::from_rgb(210, 218, 230),
                 );
                 cols[1].add_space(5.0);
-                kpi_cell(
-                    &mut cols[1],
-                    "OPEN EDGES",
-                    &format_int(m.topology.open_edge_count),
-                    edge_color,
-                );
+                kpi_cell(&mut cols[1], "TOPOLOGY EDGES", &edge_val, edge_color);
                 cols[1].add_space(5.0);
                 kpi_cell(
                     &mut cols[1],
@@ -617,11 +835,43 @@ fn draw_kpi_summary(
                     &tex_val,
                     Color32::from_rgb(210, 218, 230),
                 );
+                cols[1].add_space(5.0);
+                kpi_cell(&mut cols[1], "FLOOR / PIVOT", &floor_val, floor_color).on_hover_text(
+                    format!(
+                        "Floor Y offset: {:+.3} m | XZ center offset from origin: ({:+.2}, {:+.2}) m (dist {:.2} m)",
+                        m.pivot.floor_offset_y,
+                        m.pivot.origin_offset_xz[0],
+                        m.pivot.origin_offset_xz[1],
+                        m.pivot.origin_distance_xz
+                    ),
+                );
             });
+
+            if m.animation_count > 0 || m.joint_count > 0 {
+                ui.add_space(5.0);
+                ui.separator();
+                ui.add_space(3.0);
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new("ANIMATION")
+                            .size(9.5)
+                            .color(Color32::from_rgb(126, 138, 156)),
+                    );
+                    ui.label(
+                        RichText::new(format!(
+                            "{} clip(s) · {} joint(s)",
+                            m.animation_count, m.joint_count
+                        ))
+                        .size(11.5)
+                        .strong()
+                        .color(Color32::from_rgb(168, 222, 255)),
+                    );
+                });
+            }
         });
 }
 
-fn kpi_cell(ui: &mut egui::Ui, label: &str, value: &str, value_color: Color32) {
+fn kpi_cell(ui: &mut egui::Ui, label: &str, value: &str, value_color: Color32) -> egui::Response {
     ui.vertical(|ui| {
         ui.spacing_mut().item_spacing.y = 1.0;
         ui.label(
@@ -630,13 +880,15 @@ fn kpi_cell(ui: &mut egui::Ui, label: &str, value: &str, value_color: Color32) {
                 .color(Color32::from_rgb(126, 138, 156)),
         );
         ui.label(RichText::new(value).size(12.0).strong().color(value_color));
-    });
+    })
+    .response
 }
 
 fn draw_budget_rules_section(
     ui: &mut egui::Ui,
     hud: &HudState,
     preset: &mut ValidationPreset,
+    preset_info: PresetSourceInfo<'_>,
     actions: &mut HudActions,
 ) {
     let summary = format!(
@@ -651,15 +903,64 @@ fn draw_budget_rules_section(
         }
     );
 
-    let header = egui::RichText::new(format!("Budget Rules   {summary}"))
+    let source_tag = if preset_info.source_path.is_some() {
+        if preset_info.customized {
+            " [.meshwatch.toml*]"
+        } else {
+            " [.meshwatch.toml]"
+        }
+    } else if preset_info.customized {
+        " [custom]"
+    } else {
+        ""
+    };
+
+    let header = egui::RichText::new(format!("Budget Rules{source_tag}   {summary}"))
         .size(12.0)
-        .color(Color32::from_rgb(176, 188, 206));
+        .color(if preset_info.source_path.is_some() {
+            Color32::from_rgb(142, 206, 246)
+        } else {
+            Color32::from_rgb(176, 188, 206)
+        });
 
     egui::CollapsingHeader::new(header)
         .id_salt("budget_rules_top")
         .default_open(hud.budget_editor_open)
         .show(ui, |ui| {
             let mut changed = false;
+
+            if let Some(src) = preset_info.source_path {
+                ui.horizontal_wrapped(|ui| {
+                    let mut note = format!("Source: .meshwatch.toml ({})", preset.name);
+                    if let Some(ov) = preset_info.matched_override {
+                        note.push_str(&format!(" · glob: {ov}"));
+                    }
+                    ui.label(
+                        RichText::new(note)
+                            .small()
+                            .color(Color32::from_rgb(130, 200, 245)),
+                    )
+                    .on_hover_text(src.display().to_string());
+                    if preset_info.customized
+                        && ui.small_button("Reset to .meshwatch.toml").clicked()
+                    {
+                        actions.reset_preset = true;
+                    }
+                });
+                ui.add_space(4.0);
+            } else if preset_info.customized {
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new("Edited manually")
+                            .small()
+                            .color(Color32::from_rgb(168, 178, 194)),
+                    );
+                    if ui.small_button("Reset to Default").clicked() {
+                        actions.reset_preset = true;
+                    }
+                });
+                ui.add_space(4.0);
+            }
 
             ui.horizontal_wrapped(|ui| {
                 if ui
@@ -888,7 +1189,10 @@ fn draw_issue_card(
                 status_pill(ui, check.status);
                 ui.label(RichText::new(&check.label).strong());
 
-                if check.id == "topology.watertight" && asset.metrics.topology.open_edge_count > 0 {
+                if check.id == "topology.watertight"
+                    && (asset.metrics.topology.open_edge_count > 0
+                        || asset.metrics.topology.non_manifold_edge_count > 0)
+                {
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         let btn_text = if settings.show_open_edges {
                             "Showing"
@@ -907,6 +1211,49 @@ fn draw_issue_card(
                     .size(12.5)
                     .color(Color32::from_rgb(220, 226, 236)),
             );
+
+            if check.id == "topology.watertight"
+                && (asset.metrics.topology.open_edge_count > 0
+                    || asset.metrics.topology.non_manifold_edge_count > 0)
+            {
+                ui.add_space(3.0);
+                ui.horizontal_wrapped(|ui| {
+                    if asset.metrics.topology.open_edge_count > 0 {
+                        let (dot_rect, _) =
+                            ui.allocate_exact_size(egui::vec2(7.0, 10.0), egui::Sense::hover());
+                        ui.painter().circle_filled(
+                            dot_rect.center(),
+                            3.0,
+                            Color32::from_rgb(255, 110, 96),
+                        );
+                        ui.label(
+                            RichText::new(format!(
+                                "{} open (red)",
+                                asset.metrics.topology.open_edge_count
+                            ))
+                            .small()
+                            .color(Color32::from_rgb(255, 110, 96)),
+                        );
+                    }
+                    if asset.metrics.topology.non_manifold_edge_count > 0 {
+                        let (dot_rect, _) =
+                            ui.allocate_exact_size(egui::vec2(7.0, 10.0), egui::Sense::hover());
+                        ui.painter().circle_filled(
+                            dot_rect.center(),
+                            3.0,
+                            Color32::from_rgb(255, 206, 72),
+                        );
+                        ui.label(
+                            RichText::new(format!(
+                                "{} non-manifold (amber)",
+                                asset.metrics.topology.non_manifold_edge_count
+                            ))
+                            .small()
+                            .color(Color32::from_rgb(255, 206, 72)),
+                        );
+                    }
+                });
+            }
 
             if let Some(detail) = &check.detail {
                 if detail.len() > 110 && detail.contains("; ") {
@@ -940,18 +1287,29 @@ fn draw_issue_card(
 
 fn draw_compact_pass_row(ui: &mut egui::Ui, check: &CheckResult) {
     let row = ui
-        .horizontal(|ui| {
-            status_pill(ui, CheckStatus::Pass);
-            ui.label(
-                RichText::new(&check.label)
-                    .size(12.0)
-                    .color(Color32::from_rgb(186, 196, 210)),
-            );
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                ui.label(
-                    RichText::new(&check.summary)
-                        .size(11.5)
-                        .color(Color32::from_rgb(142, 154, 170)),
+        .vertical(|ui| {
+            ui.spacing_mut().item_spacing.y = 2.0;
+            ui.horizontal(|ui| {
+                status_pill(ui, CheckStatus::Pass);
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(&check.label)
+                            .size(12.0)
+                            .strong()
+                            .color(Color32::from_rgb(196, 206, 220)),
+                    )
+                    .truncate(),
+                );
+            });
+            ui.horizontal(|ui| {
+                ui.add_space(4.0);
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(&check.summary)
+                            .size(11.5)
+                            .color(Color32::from_rgb(142, 154, 170)),
+                    )
+                    .wrap(),
                 );
             });
         })
@@ -960,7 +1318,7 @@ fn draw_compact_pass_row(ui: &mut egui::Ui, check: &CheckResult) {
     if let Some(detail) = &check.detail {
         row.on_hover_text(detail);
     }
-    ui.add_space(3.0);
+    ui.add_space(4.0);
 }
 
 fn draw_materials_section(ui: &mut egui::Ui, asset: &LoadedAsset) {
@@ -1068,27 +1426,32 @@ fn draw_textures_section(
             let row_text = format!("#{} {name}", tex.index);
 
             ui.horizontal(|ui| {
-                let btn = ui.add(
-                    egui::Button::new(
-                        RichText::new(row_text)
-                            .size(11.5)
-                            .color(Color32::from_rgb(208, 218, 232)),
-                    )
-                    .frame(false),
+                let res_label = format!("{}×{} {origin}", tex.width, tex.height);
+                let name_max_w = (ui.available_width() - 96.0).max(80.0);
+                ui.allocate_ui_with_layout(
+                    egui::vec2(name_max_w, 18.0),
+                    egui::Layout::left_to_right(egui::Align::Center),
+                    |ui| {
+                        let btn = ui.add(
+                            egui::Button::new(
+                                RichText::new(&row_text)
+                                    .size(11.5)
+                                    .color(Color32::from_rgb(208, 218, 232)),
+                            )
+                            .truncate()
+                            .frame(false),
+                        );
+                        if let Some(mode) = target_mode
+                            && btn
+                                .on_hover_text(format!("Click to isolate {} channel", mode.label()))
+                                .clicked()
+                        {
+                            settings.render_mode = mode;
+                        }
+                    },
                 );
-                if let Some(mode) = target_mode
-                    && btn
-                        .on_hover_text(format!("Click to isolate {} channel", mode.label()))
-                        .clicked()
-                {
-                    settings.render_mode = mode;
-                }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    ui.label(
-                        RichText::new(format!("{}×{} {origin}", tex.width, tex.height))
-                            .small()
-                            .color(res_color),
-                    );
+                    ui.label(RichText::new(res_label).small().color(res_color));
                 });
             });
         }
@@ -1110,6 +1473,223 @@ fn usage_to_render_mode(usage: TextureUsage) -> RenderMode {
         TextureUsage::MetallicRoughness => RenderMode::Roughness,
         TextureUsage::Occlusion => RenderMode::Ao,
         TextureUsage::Emissive => RenderMode::Emissive,
+    }
+}
+
+fn draw_animation_bar(
+    ui: &mut egui::Ui,
+    anim: &mw_core::AnimationData,
+    pb: &mut AnimationPlayback,
+    actions: &mut HudActions,
+) {
+    if pb.clip_index >= anim.clips.len() {
+        pb.clip_index = 0;
+    }
+    let clip = &anim.clips[pb.clip_index];
+    let duration = clip.duration.max(0.001);
+
+    egui::Panel::bottom("animation_bar")
+        .frame(
+            Frame::new()
+                .fill(Color32::from_rgba_unmultiplied(16, 19, 26, 240))
+                .inner_margin(Margin::symmetric(12, 6))
+                .stroke(Stroke::new(1.0, Color32::from_rgb(40, 46, 58))),
+        )
+        .show(ui, |ui| {
+            ui.horizontal(|ui| {
+                let play_label = if pb.playing { "Pause" } else { "Play" };
+                if ui
+                    .button(RichText::new(play_label).strong())
+                    .on_hover_text("Play / Pause animation (P)")
+                    .clicked()
+                {
+                    pb.playing = !pb.playing;
+                }
+
+                egui::ComboBox::from_id_salt("anim_clip_picker")
+                    .selected_text(RichText::new(&clip.name).size(12.0))
+                    .width(150.0)
+                    .show_ui(ui, |ui| {
+                        for (idx, c) in anim.clips.iter().enumerate() {
+                            let label = format!("{} ({:.2}s)", c.name, c.duration);
+                            if ui.selectable_label(pb.clip_index == idx, label).clicked() {
+                                pb.clip_index = idx;
+                                pb.time = 0.0;
+                                actions.animation_scrubbed = true;
+                            }
+                        }
+                    });
+
+                let mut t = pb.time.clamp(0.0, duration);
+                let slider_w = (ui.available_width() - 230.0).max(120.0);
+                ui.spacing_mut().slider_width = slider_w;
+                if ui
+                    .add(egui::Slider::new(&mut t, 0.0..=duration).show_value(false))
+                    .changed()
+                {
+                    pb.time = t;
+                    actions.animation_scrubbed = true;
+                }
+
+                ui.label(
+                    RichText::new(format!("{:.2}s / {:.2}s", pb.time, clip.duration))
+                        .small()
+                        .monospace()
+                        .color(Color32::from_rgb(184, 196, 214)),
+                );
+
+                ui.toggle_value(&mut pb.looping, "Loop");
+
+                egui::ComboBox::from_id_salt("anim_speed_picker")
+                    .selected_text(RichText::new(format!("{:.2}x", pb.speed)).small())
+                    .width(58.0)
+                    .show_ui(ui, |ui| {
+                        for spd in [0.25_f32, 0.5, 1.0, 2.0] {
+                            let label = format!("{spd}x");
+                            if ui
+                                .selectable_label((pb.speed - spd).abs() < 0.01, label)
+                                .clicked()
+                            {
+                                pb.speed = spd;
+                            }
+                        }
+                    });
+            });
+        });
+}
+
+fn draw_comparison_overlay(
+    ui: &mut egui::Ui,
+    viewport_rect: egui::Rect,
+    lhs: &LoadedAsset,
+    rhs: &LoadedAsset,
+    actions: &mut HudActions,
+) {
+    if viewport_rect.width() < 80.0 || viewport_rect.height() < 80.0 {
+        return;
+    }
+    let mid_x = viewport_rect.center().x;
+
+    // Vertical split divider line
+    ui.painter().line_segment(
+        [
+            egui::pos2(mid_x, viewport_rect.top()),
+            egui::pos2(mid_x, viewport_rect.bottom()),
+        ],
+        Stroke::new(1.5, Color32::from_rgba_unmultiplied(110, 155, 210, 180)),
+    );
+
+    // Left pane asset badge
+    egui::Area::new(ui.make_persistent_id("compare_lhs_badge"))
+        .fixed_pos(egui::pos2(
+            viewport_rect.left() + 12.0,
+            viewport_rect.top() + 10.0,
+        ))
+        .interactable(false)
+        .show(ui.ctx(), |ui| {
+            Frame::new()
+                .fill(Color32::from_rgba_unmultiplied(16, 20, 28, 220))
+                .corner_radius(CornerRadius::same(6))
+                .stroke(Stroke::new(1.0, Color32::from_rgb(76, 134, 198)))
+                .inner_margin(Margin::symmetric(10, 5))
+                .show(ui, |ui| {
+                    ui.label(
+                        RichText::new(format!(
+                            "L: {} ({} tris)",
+                            lhs.name,
+                            format_int(lhs.metrics.triangle_count)
+                        ))
+                        .size(11.5)
+                        .strong()
+                        .color(Color32::from_rgb(228, 236, 248)),
+                    );
+                });
+        });
+
+    // Right pane asset badge
+    egui::Area::new(ui.make_persistent_id("compare_rhs_badge"))
+        .fixed_pos(egui::pos2(mid_x + 12.0, viewport_rect.top() + 10.0))
+        .interactable(false)
+        .show(ui.ctx(), |ui| {
+            Frame::new()
+                .fill(Color32::from_rgba_unmultiplied(16, 20, 28, 220))
+                .corner_radius(CornerRadius::same(6))
+                .stroke(Stroke::new(1.0, Color32::from_rgb(92, 182, 152)))
+                .inner_margin(Margin::symmetric(10, 5))
+                .show(ui, |ui| {
+                    ui.label(
+                        RichText::new(format!(
+                            "R: {} ({} tris)",
+                            rhs.name,
+                            format_int(rhs.metrics.triangle_count)
+                        ))
+                        .size(11.5)
+                        .strong()
+                        .color(Color32::from_rgb(212, 240, 226)),
+                    );
+                });
+        });
+
+    // Bottom-center live delta summary pill bar
+    let lm = &lhs.metrics;
+    let rm = &rhs.metrics;
+    let tri_delta = format_pct_delta(lm.triangle_count, rm.triangle_count);
+    let vert_delta = format_pct_delta(lm.vertex_count, rm.vertex_count);
+    let vram_diff = rm.vram.total_vram_bytes as i64 - lm.vram.total_vram_bytes as i64;
+    let vram_delta = if vram_diff == 0 {
+        "0 B".to_string()
+    } else if vram_diff > 0 {
+        format!("+{}", format_bytes(vram_diff as u64))
+    } else {
+        format!("-{}", format_bytes((-vram_diff) as u64))
+    };
+
+    let bar_y = (viewport_rect.bottom() - 42.0).max(viewport_rect.top() + 44.0);
+    egui::Area::new(ui.make_persistent_id("compare_delta_bar"))
+        .fixed_pos(egui::pos2((mid_x - 240.0).max(viewport_rect.left() + 8.0), bar_y))
+        .show(ui.ctx(), |ui| {
+            Frame::new()
+                .fill(Color32::from_rgba_unmultiplied(15, 18, 25, 235))
+                .corner_radius(CornerRadius::same(7))
+                .stroke(Stroke::new(1.0, Color32::from_rgb(56, 68, 88)))
+                .inner_margin(Margin::symmetric(12, 6))
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new(format!(
+                                "Tris: {tri_delta}   ·   Verts: {vert_delta}   ·   VRAM: {vram_delta}   ·   Open Edges: {} -> {}",
+                                lm.topology.open_edge_count,
+                                rm.topology.open_edge_count
+                            ))
+                            .size(11.5)
+                            .color(Color32::from_rgb(214, 224, 238)),
+                        );
+                        if ui
+                            .small_button("×")
+                            .on_hover_text("Exit side-by-side comparison")
+                            .clicked()
+                        {
+                            actions.set_compare_tab = Some(None);
+                        }
+                    });
+                });
+        });
+}
+
+fn format_pct_delta(base: usize, other: usize) -> String {
+    if base == 0 {
+        return if other == 0 {
+            "0%".to_string()
+        } else {
+            format!("+{other}")
+        };
+    }
+    let diff = other as f64 - base as f64;
+    let pct = (diff / base as f64) * 100.0;
+    if pct.abs() < 0.05 {
+        "0.0%".to_string()
+    } else {
+        format!("{pct:+.1}%")
     }
 }
 
@@ -1270,4 +1850,17 @@ fn status_pill(ui: &mut egui::Ui, status: CheckStatus) {
         .show(ui, |ui| {
             ui.label(RichText::new(status.label()).size(11.0).strong().color(fg));
         });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pct_delta_formats_comparison_changes() {
+        assert_eq!(format_pct_delta(1000, 500), "-50.0%");
+        assert_eq!(format_pct_delta(1000, 1250), "+25.0%");
+        assert_eq!(format_pct_delta(1000, 1000), "0.0%");
+        assert_eq!(format_pct_delta(0, 0), "0%");
+    }
 }
