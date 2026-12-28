@@ -19,12 +19,29 @@ By submitting any contribution to this repository — including pull requests, c
 
 If you do not agree to these terms, please do not submit contributions to this repository.
 
+## What to PR Directly vs. Discuss First
+
+To save your time and avoid unmerged work, please follow these scope guidelines:
+
+**Welcome directly as Pull Requests:**
+- Bug fixes, crash fixes, and glTF/GLB parsing edge cases
+- New or improved geometry/topology/texture validation checks and unit tests
+- Renderer, shader, HUD, and macOS UX polish
+- Documentation fixes and small CLI ergonomics improvements
+
+**Please open an issue to discuss first:**
+- Adding new crates or external dependencies to `[workspace.dependencies]`
+- Large architectural refactors or cross-crate API changes
+- Major new features, Pro-tier / paid workflow ideas, or packaging changes
+
 ## Development Guidelines
 
 - **Workspace dependencies:** All dependencies must be declared in root `Cargo.toml` under `[workspace.dependencies]` and inherited via `*.workspace = true` in member crates (see [AGENTS.md](AGENTS.md), enforced by `crates/mw-core/tests/workspace_rules.rs`).
 - **Keep dependencies lean:** Avoid unnecessary abstractions or heavy crates.
+- **Test assets (`assets/`):** Any `.glb`/`.gltf` or texture fixture added to `assets/` must be tiny (ideally `< 50 KB`), original or CC0-licensed, and free of third-party copyrighted textures.
 - **Verify before opening a PR:**
   ```bash
+  cargo fmt --all -- --check
   cargo clippy --workspace --all-targets -- -D warnings
   cargo test --workspace
   ```
