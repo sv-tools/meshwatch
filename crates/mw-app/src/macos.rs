@@ -1,3 +1,5 @@
+use crate::mcp::AppEvent;
+use crate::recent::format_recent_labels;
 use mw_core::about;
 use objc2::rc::Retained;
 use objc2::runtime::AnyObject;
@@ -5,51 +7,111 @@ use objc2::{AnyThread, MainThreadOnly, define_class, msg_send, sel};
 use objc2_app_kit::{
     NSAboutPanelOptionApplicationIcon, NSAboutPanelOptionApplicationName,
     NSAboutPanelOptionApplicationVersion, NSAboutPanelOptionCredits, NSAboutPanelOptionVersion,
-    NSApplication, NSImage, NSLinkAttributeName, NSMutableParagraphStyle,
-    NSParagraphStyleAttributeName, NSTextAlignment,
+    NSApplication, NSEventModifierFlags, NSImage, NSLinkAttributeName, NSMenu, NSMenuItem,
+    NSModalResponseOK, NSMutableParagraphStyle, NSOpenPanel, NSParagraphStyleAttributeName,
+    NSTextAlignment,
 };
 use objc2_foundation::{
     MainThreadMarker, NSAttributedString, NSData, NSDictionary, NSMutableAttributedString,
     NSObject, NSRange, NSString, NSURL,
 };
-use std::sync::OnceLock;
+use std::path::PathBuf;
+use std::sync::{Mutex, OnceLock};
+use winit::event_loop::EventLoopProxy;
 
 static APP_ICON_PNG: &[u8] = include_bytes!("../assets/app_icon_256.png");
 
 define_class!(
     #[unsafe(super(NSObject))]
     #[thread_kind = MainThreadOnly]
-    #[name = "MeshwatchAboutMenuTarget"]
-    struct AboutMenuTarget;
+    #[name = "MeshwatchMenuTarget"]
+    struct MenuTarget;
 
-    impl AboutMenuTarget {
+    impl MenuTarget {
         #[unsafe(method(showCustomAboutPanel:))]
         fn show_custom_about_panel(&self, _sender: Option<&AnyObject>) {
             show_native_about_panel();
         }
+
+        #[unsafe(method(openDocument:))]
+        fn open_document(&self, _sender: Option<&AnyObject>) {
+            show_open_file_dialog();
+        }
+
+        #[unsafe(method(openRecentFile:))]
+        fn open_recent_file(&self, sender: Option<&NSMenuItem>) {
+            let Some(item) = sender else { return };
+            let idx = item.tag();
+            if idx < 0 {
+                return;
+            }
+            let path = RECENT_PATHS
+                .get_or_init(|| Mutex::new(Vec::new()))
+                .lock()
+                .ok()
+                .and_then(|list| list.get(idx as usize).cloned());
+            if let Some(path) = path {
+                send_event(AppEvent::OpenFiles(vec![path]));
+            }
+        }
+
+        #[unsafe(method(clearRecentFiles:))]
+        fn clear_recent_files(&self, _sender: Option<&AnyObject>) {
+            send_event(AppEvent::ClearRecentFiles);
+        }
+
+        #[unsafe(method(reloadActiveTab:))]
+        fn reload_active_tab(&self, _sender: Option<&AnyObject>) {
+            send_event(AppEvent::ReloadActive);
+        }
+
+        #[unsafe(method(closeActiveTab:))]
+        fn close_active_tab(&self, _sender: Option<&AnyObject>) {
+            send_event(AppEvent::CloseActiveTab);
+        }
     }
 );
 
-impl AboutMenuTarget {
+impl MenuTarget {
     fn new(mtm: MainThreadMarker) -> Retained<Self> {
         unsafe { msg_send![Self::alloc(mtm), init] }
     }
 }
 
-struct SendPtr(*mut AnyObject);
-unsafe impl Send for SendPtr {}
-unsafe impl Sync for SendPtr {}
+struct SendPtr<T>(*mut T);
+unsafe impl<T> Send for SendPtr<T> {}
+unsafe impl<T> Sync for SendPtr<T> {}
 
-static ABOUT_TARGET: OnceLock<SendPtr> = OnceLock::new();
+static MENU_TARGET: OnceLock<SendPtr<AnyObject>> = OnceLock::new();
+static RECENT_MENU: OnceLock<SendPtr<NSMenu>> = OnceLock::new();
+static EVENT_PROXY: OnceLock<EventLoopProxy<AppEvent>> = OnceLock::new();
+static RECENT_PATHS: OnceLock<Mutex<Vec<PathBuf>>> = OnceLock::new();
+
+fn send_event(event: AppEvent) {
+    if let Some(proxy) = EVENT_PROXY.get() {
+        let _ = proxy.send_event(event);
+    }
+}
 
 fn load_app_icon() -> Option<Retained<NSImage>> {
     let data = NSData::with_bytes(APP_ICON_PNG);
     NSImage::initWithData(NSImage::alloc(), &data)
 }
 
-/// Sets the native macOS Dock/app icon and hooks `meshwatch -> About meshwatch` to show
-/// our populated native About panel with version, description, About Me, and clickable links.
-pub fn install_app_icon_and_about_menu() {
+fn menu_target(mtm: MainThreadMarker) -> &'static AnyObject {
+    let ptr = MENU_TARGET.get_or_init(|| {
+        let target = MenuTarget::new(mtm);
+        let raw = Retained::into_raw(target).cast::<AnyObject>();
+        SendPtr(raw)
+    });
+    unsafe { &*ptr.0 }
+}
+
+/// Sets the native macOS Dock/app icon, hooks `meshwatch -> About meshwatch`, and installs
+/// the native `File` menu (`Open...`, `Open Recent`, `Reload`, `Close Tab`).
+pub fn install_app_icon_and_menus(proxy: EventLoopProxy<AppEvent>, initial_recent: &[PathBuf]) {
+    let _ = EVENT_PROXY.set(proxy);
+
     let Some(mtm) = MainThreadMarker::new() else {
         return;
     };
@@ -64,38 +126,221 @@ pub fn install_app_icon_and_about_menu() {
     let Some(main_menu) = app.mainMenu() else {
         return;
     };
-    let Some(app_menu_item) = main_menu.itemAtIndex(0) else {
-        return;
-    };
-    let Some(app_submenu) = app_menu_item.submenu() else {
-        return;
-    };
 
-    let target_ptr = ABOUT_TARGET.get_or_init(|| {
-        let target = AboutMenuTarget::new(mtm);
-        let raw = Retained::into_raw(target).cast::<AnyObject>();
-        SendPtr(raw)
-    });
+    let target = menu_target(mtm);
 
-    let count = app_submenu.numberOfItems();
-    for i in 0..count {
-        let Some(item) = app_submenu.itemAtIndex(i) else {
-            continue;
-        };
-        let is_about = item.action() == Some(sel!(orderFrontStandardAboutPanel:))
-            || item
-                .title()
-                .to_string()
-                .to_ascii_lowercase()
-                .starts_with("about ");
-        if is_about {
-            unsafe {
-                let target_ref = target_ptr.0.as_ref();
-                item.setTarget(target_ref);
-                item.setAction(Some(sel!(showCustomAboutPanel:)));
+    // 1. Hook `meshwatch -> About meshwatch`
+    if let Some(app_menu_item) = main_menu.itemAtIndex(0)
+        && let Some(app_submenu) = app_menu_item.submenu()
+    {
+        let count = app_submenu.numberOfItems();
+        for i in 0..count {
+            let Some(item) = app_submenu.itemAtIndex(i) else {
+                continue;
+            };
+            let is_about = item.action() == Some(sel!(orderFrontStandardAboutPanel:))
+                || item
+                    .title()
+                    .to_string()
+                    .to_ascii_lowercase()
+                    .starts_with("about ");
+            if is_about {
+                unsafe {
+                    item.setTarget(Some(target));
+                    item.setAction(Some(sel!(showCustomAboutPanel:)));
+                }
+                break;
             }
-            break;
         }
+    }
+
+    // 2. Install native `File` menu right next to the application menu
+    install_file_menu(mtm, &main_menu, target);
+    update_recent_files_menu(initial_recent);
+}
+
+fn install_file_menu(mtm: MainThreadMarker, main_menu: &NSMenu, target: &AnyObject) {
+    let file_title = NSString::from_str("File");
+    let file_menu = NSMenu::initWithTitle(NSMenu::alloc(mtm), &file_title);
+    file_menu.setAutoenablesItems(false);
+
+    // Open... (Cmd+O)
+    let open_item = make_menu_item(
+        mtm,
+        "Open…",
+        "o",
+        NSEventModifierFlags::Command,
+        Some(target),
+        Some(sel!(openDocument:)),
+    );
+    file_menu.addItem(&open_item);
+
+    // Open Recent submenu
+    let recent_title = NSString::from_str("Open Recent");
+    let recent_menu = NSMenu::initWithTitle(NSMenu::alloc(mtm), &recent_title);
+    recent_menu.setAutoenablesItems(false);
+
+    let recent_parent = make_menu_item(
+        mtm,
+        "Open Recent",
+        "",
+        NSEventModifierFlags::empty(),
+        None,
+        None,
+    );
+    recent_parent.setSubmenu(Some(&recent_menu));
+    file_menu.addItem(&recent_parent);
+
+    let raw_recent = Retained::into_raw(recent_menu);
+    let _ = RECENT_MENU.set(SendPtr(raw_recent));
+
+    file_menu.addItem(&NSMenuItem::separatorItem(mtm));
+
+    // Reload (Cmd+R)
+    let reload_item = make_menu_item(
+        mtm,
+        "Reload",
+        "r",
+        NSEventModifierFlags::Command,
+        Some(target),
+        Some(sel!(reloadActiveTab:)),
+    );
+    file_menu.addItem(&reload_item);
+
+    // Close Tab (Cmd+W)
+    let close_item = make_menu_item(
+        mtm,
+        "Close Tab",
+        "w",
+        NSEventModifierFlags::Command,
+        Some(target),
+        Some(sel!(closeActiveTab:)),
+    );
+    file_menu.addItem(&close_item);
+
+    let file_menu_item = NSMenuItem::new(mtm);
+    file_menu_item.setTitle(&file_title);
+    file_menu_item.setSubmenu(Some(&file_menu));
+
+    let insert_idx = if main_menu.numberOfItems() > 0 { 1 } else { 0 };
+    main_menu.insertItem_atIndex(&file_menu_item, insert_idx);
+}
+
+fn make_menu_item(
+    mtm: MainThreadMarker,
+    title: &str,
+    key_equivalent: &str,
+    modifiers: NSEventModifierFlags,
+    target: Option<&AnyObject>,
+    action: Option<objc2::runtime::Sel>,
+) -> Retained<NSMenuItem> {
+    let ns_title = NSString::from_str(title);
+    let ns_key = NSString::from_str(key_equivalent);
+    let item = unsafe {
+        NSMenuItem::initWithTitle_action_keyEquivalent(
+            NSMenuItem::alloc(mtm),
+            &ns_title,
+            action,
+            &ns_key,
+        )
+    };
+    if !key_equivalent.is_empty() {
+        item.setKeyEquivalentModifierMask(modifiers);
+    }
+    unsafe {
+        item.setTarget(target);
+    }
+    item
+}
+
+/// Rebuilds the `File -> Open Recent` submenu from the current MRU file list.
+pub fn update_recent_files_menu(recent: &[PathBuf]) {
+    let Some(mtm) = MainThreadMarker::new() else {
+        return;
+    };
+    let Some(menu_ptr) = RECENT_MENU.get() else {
+        return;
+    };
+    let recent_menu = unsafe { &*menu_ptr.0 };
+    let target = menu_target(mtm);
+
+    if let Ok(mut guard) = RECENT_PATHS.get_or_init(|| Mutex::new(Vec::new())).lock() {
+        *guard = recent.to_vec();
+    }
+
+    recent_menu.removeAllItems();
+
+    if recent.is_empty() {
+        let empty_item = make_menu_item(
+            mtm,
+            "No Recent Files",
+            "",
+            NSEventModifierFlags::empty(),
+            None,
+            None,
+        );
+        empty_item.setEnabled(false);
+        recent_menu.addItem(&empty_item);
+    } else {
+        let labels = format_recent_labels(recent);
+        for (idx, (label, path)) in labels.iter().zip(recent.iter()).enumerate() {
+            let item = make_menu_item(
+                mtm,
+                label,
+                "",
+                NSEventModifierFlags::empty(),
+                Some(target),
+                Some(sel!(openRecentFile:)),
+            );
+            item.setTag(idx as isize);
+            let tooltip = NSString::from_str(&path.display().to_string());
+            item.setToolTip(Some(&tooltip));
+            recent_menu.addItem(&item);
+        }
+    }
+
+    recent_menu.addItem(&NSMenuItem::separatorItem(mtm));
+
+    let clear_item = make_menu_item(
+        mtm,
+        "Clear Menu",
+        "",
+        NSEventModifierFlags::empty(),
+        Some(target),
+        Some(sel!(clearRecentFiles:)),
+    );
+    clear_item.setEnabled(!recent.is_empty());
+    recent_menu.addItem(&clear_item);
+}
+
+/// Opens a native macOS `NSOpenPanel` allowing multi-selection of `.glb`/`.gltf` models
+/// (or `.png`/`.jpg` textures to attach to the active tab).
+pub fn show_open_file_dialog() {
+    let Some(mtm) = MainThreadMarker::new() else {
+        return;
+    };
+    let panel = NSOpenPanel::openPanel(mtm);
+    panel.setCanChooseFiles(true);
+    panel.setCanChooseDirectories(false);
+    panel.setAllowsMultipleSelection(true);
+    let title = NSString::from_str("Open .glb / .gltf Asset");
+    panel.setTitle(Some(&title));
+
+    let response = panel.runModal();
+    if response != NSModalResponseOK {
+        return;
+    }
+
+    let urls = panel.URLs();
+    let mut paths = Vec::new();
+    for url in urls.iter() {
+        if let Some(ns_path) = url.path() {
+            paths.push(PathBuf::from(ns_path.to_string()));
+        }
+    }
+
+    if !paths.is_empty() {
+        send_event(AppEvent::OpenFiles(paths));
     }
 }
 

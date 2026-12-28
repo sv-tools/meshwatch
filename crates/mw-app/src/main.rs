@@ -3,11 +3,13 @@ mod hud;
 #[cfg(target_os = "macos")]
 mod macos;
 mod mcp;
+mod recent;
 mod renderer;
 
 use crate::camera::OrbitCamera;
 use crate::hud::{HudState, TabInfo, draw_hud};
 use crate::mcp::{AppEvent, DEFAULT_MCP_PORT, McpCommand, McpToolOutput, spawn_mcp_server};
+use crate::recent::RecentFiles;
 use crate::renderer::{RenderMode, Renderer, ViewSettings};
 use glam::Vec3;
 use mw_core::{
@@ -20,7 +22,7 @@ use std::sync::Arc;
 use winit::application::ApplicationHandler;
 use winit::dpi::LogicalSize;
 use winit::event::{ElementState, MouseButton, MouseScrollDelta, WindowEvent};
-use winit::event_loop::{ActiveEventLoop, EventLoop};
+use winit::event_loop::{ActiveEventLoop, EventLoop, EventLoopProxy};
 use winit::keyboard::{KeyCode, ModifiersState, PhysicalKey};
 use winit::window::{Window, WindowId};
 
@@ -35,6 +37,8 @@ struct AssetTab {
 
 struct App {
     initial_paths: Vec<PathBuf>,
+    #[cfg(target_os = "macos")]
+    event_proxy: EventLoopProxy<AppEvent>,
     window: Option<Arc<Window>>,
     renderer: Option<Renderer>,
     egui_ctx: egui::Context,
@@ -48,6 +52,7 @@ struct App {
 
     hud: HudState,
     preset: ValidationPreset,
+    recent: RecentFiles,
 
     left_pressed: bool,
     right_pressed: bool,
@@ -57,13 +62,19 @@ struct App {
 }
 
 impl App {
-    fn new(initial_paths: Vec<PathBuf>, mcp_port: Option<u16>) -> Self {
+    fn new(
+        initial_paths: Vec<PathBuf>,
+        mcp_port: Option<u16>,
+        #[cfg(target_os = "macos")] event_proxy: EventLoopProxy<AppEvent>,
+    ) -> Self {
         let hud = HudState {
             mcp_port,
             ..Default::default()
         };
         Self {
             initial_paths,
+            #[cfg(target_os = "macos")]
+            event_proxy,
             window: None,
             renderer: None,
             egui_ctx: egui::Context::default(),
@@ -75,6 +86,7 @@ impl App {
             fallback_settings: ViewSettings::default(),
             hud,
             preset: ValidationPreset::default(),
+            recent: RecentFiles::load_default(),
             left_pressed: false,
             right_pressed: false,
             middle_pressed: false,
@@ -156,6 +168,7 @@ impl App {
                     existing.report = report;
                     self.active_tab_id = Some(tab_id);
                     self.hud.last_error = None;
+                    self.record_recent_file(&canonical);
                     self.update_window_title();
                     self.request_redraw();
                     return Ok(tab_id);
@@ -173,7 +186,7 @@ impl App {
 
                 self.tabs.push(AssetTab {
                     id: tab_id,
-                    canonical_path: canonical,
+                    canonical_path: canonical.clone(),
                     asset: loaded,
                     report,
                     camera,
@@ -181,6 +194,7 @@ impl App {
                 });
                 self.active_tab_id = Some(tab_id);
                 self.hud.last_error = None;
+                self.record_recent_file(&canonical);
                 self.update_window_title();
                 self.request_redraw();
                 Ok(tab_id)
@@ -190,6 +204,22 @@ impl App {
                 self.hud.last_error = Some(msg.clone());
                 self.request_redraw();
                 Err(msg)
+            }
+        }
+    }
+
+    fn record_recent_file(&mut self, path: &Path) {
+        self.recent.record(path);
+        #[cfg(target_os = "macos")]
+        macos::update_recent_files_menu(self.recent.entries());
+    }
+
+    fn open_paths(&mut self, paths: &[PathBuf]) {
+        for path in paths {
+            if is_image_path(path) {
+                let _ = self.attach_texture_to_active_tab(path, None, None);
+            } else {
+                let _ = self.load_path(path, true);
             }
         }
     }
@@ -779,7 +809,7 @@ impl ApplicationHandler<AppEvent> for App {
         self.egui_state = Some(egui_state);
 
         #[cfg(target_os = "macos")]
-        macos::install_app_icon_and_about_menu();
+        macos::install_app_icon_and_menus(self.event_proxy.clone(), self.recent.entries());
 
         let initial = std::mem::take(&mut self.initial_paths);
         for path in initial {
@@ -792,6 +822,27 @@ impl ApplicationHandler<AppEvent> for App {
             AppEvent::Mcp(req) => {
                 let result = self.handle_mcp_command(req.command);
                 let _ = req.reply.send(result);
+            }
+            #[cfg(target_os = "macos")]
+            AppEvent::OpenFiles(paths) => {
+                self.open_paths(&paths);
+            }
+            #[cfg(target_os = "macos")]
+            AppEvent::ReloadActive => {
+                if let Some(path) = self.active_tab().and_then(|t| t.asset.path.clone()) {
+                    let _ = self.load_path(&path, false);
+                }
+            }
+            #[cfg(target_os = "macos")]
+            AppEvent::CloseActiveTab => {
+                if let Some(id) = self.active_tab_id {
+                    let _ = self.close_tab_by_id(id);
+                }
+            }
+            #[cfg(target_os = "macos")]
+            AppEvent::ClearRecentFiles => {
+                self.recent.clear();
+                macos::update_recent_files_menu(self.recent.entries());
             }
         }
     }
@@ -1044,6 +1095,11 @@ fn main() {
             },
         );
 
-    let mut app = App::new(args.initial_paths, active_port);
+    let mut app = App::new(
+        args.initial_paths,
+        active_port,
+        #[cfg(target_os = "macos")]
+        event_loop.create_proxy(),
+    );
     event_loop.run_app(&mut app).expect("event loop error");
 }
