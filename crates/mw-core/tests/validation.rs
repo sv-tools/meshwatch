@@ -532,6 +532,7 @@ fn missing_textures_rule_is_separate_and_embedded_uncompressed_warns_with_bc_sav
             is_external: false,
             source_path: None,
         }],
+        external_buffers: Vec::new(),
         missing_textures: vec!["textures/missing_norm.png".to_string()],
         ambiguous_textures: Vec::new(),
         animation: None,
@@ -600,12 +601,21 @@ fn missing_textures_rule_is_separate_and_embedded_uncompressed_warns_with_bc_sav
             .any(|c| c.id == "textures.embedded_uncompressed")
     );
 
-    // Fix plan emits actionable items for missing files, missing PBR maps, and BC7/BC5 compression
+    // Fix plan emits actionable items for missing files, missing PBR maps, and native BC7/BC5 transcoding
     let fixes = build_fix_plan(&asset, &report, &preset);
     assert!(fixes.iter().any(|f| f.rule == "textures.missing"));
+    let emb_fix = fixes
+        .iter()
+        .find(|f| f.rule == "textures.embedded_uncompressed")
+        .expect("embedded fix action");
+    let cmd = emb_fix.command_hint.as_deref().expect("ktx command hint");
     assert!(
-        fixes
-            .iter()
-            .any(|f| f.rule == "textures.embedded_uncompressed" && f.command_hint.is_some())
+        cmd.contains("ktx transcode --target bc7"),
+        "expected native BC7 transcode step, got: {cmd}"
+    );
+    assert!(
+        emb_fix.detail.contains("UASTC") && emb_fix.detail.contains("transcoding"),
+        "expected UASTC transcoding caveat, got: {}",
+        emb_fix.detail
     );
 }

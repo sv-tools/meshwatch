@@ -29,9 +29,9 @@ use crate::report_card::{
 use crate::watcher::HotReloader;
 use glam::Vec3;
 use mw_core::{
-    AnimationScratch, LoadOptions, LoadedAsset, ProjectConfig, ResolvedPreset, TextureUsage,
-    ValidationPreset, ValidationReport, attach_external_texture, build_fix_plan, diff_paths,
-    export_glb, export_obj, export_ply, export_stl, infer_texture_usage_from_path,
+    AnimationScratch, LoadOptions, LoadedAsset, ProjectConfig, ResolvedPreset, RuleSeverity,
+    TextureUsage, ValidationPreset, ValidationReport, attach_external_texture, build_fix_plan,
+    diff_paths, export_glb, export_obj, export_ply, export_stl, infer_texture_usage_from_path,
     load_asset_with_options, resolve_preset_for_asset, validate_asset,
 };
 use serde_json::{Value, json};
@@ -409,10 +409,12 @@ impl App {
             existing.report = report;
             self.active_tab_id = Some(tab_id);
             self.apply_animation_frame(tab_id);
-            self.watch_tab(tab_id);
-            self.record_recent_file(&canonical);
-            self.update_window_title();
-            self.request_redraw();
+            if self.window.is_some() {
+                self.watch_tab(tab_id);
+                self.record_recent_file(&canonical);
+                self.update_window_title();
+                self.request_redraw();
+            }
             return tab_id;
         }
 
@@ -441,10 +443,29 @@ impl App {
             anim_scratch: AnimationScratch::default(),
         });
         self.active_tab_id = Some(tab_id);
-        self.watch_tab(tab_id);
-        self.record_recent_file(&canonical);
-        self.update_window_title();
-        self.request_redraw();
+        // In windowless --headless MCP mode, bound open tabs (and GPU scenes/VRAM) to prevent
+        // unbounded memory growth across long multi-hundred-model AI inspection sessions.
+        const MAX_HEADLESS_TABS: usize = 4;
+        if self.window.is_none() {
+            while self.tabs.len() > MAX_HEADLESS_TABS {
+                if let Some(evict_id) = self
+                    .tabs
+                    .iter()
+                    .find(|t| Some(t.id) != self.active_tab_id)
+                    .map(|t| t.id)
+                {
+                    let _ = self.close_tab_by_id(evict_id);
+                } else {
+                    break;
+                }
+            }
+        }
+        if self.window.is_some() {
+            self.watch_tab(tab_id);
+            self.record_recent_file(&canonical);
+            self.update_window_title();
+            self.request_redraw();
+        }
         tab_id
     }
 
@@ -487,11 +508,20 @@ impl App {
         &mut self,
         path: &Path,
         frame_camera: bool,
+        call_preset: Option<&Path>,
         call_texture_roots: &[PathBuf],
         call_prefer_ktx2: Option<bool>,
     ) -> Result<u64, String> {
         let canonical = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
-        let resolved = self.resolve_tab_preset(&canonical);
+        let resolved = match call_preset {
+            Some(preset_path) => {
+                let cfg = ProjectConfig::from_file(preset_path).map_err(|err| {
+                    format!("failed to load preset {}: {err}", preset_path.display())
+                })?;
+                cfg.resolve_for_asset(&canonical)
+            }
+            None => self.resolve_tab_preset(&canonical),
+        };
         let mut texture_roots = resolved.resolved_texture_roots();
         for root in self
             .extra_texture_roots
@@ -529,7 +559,12 @@ impl App {
             .unwrap_or_else(|| tab.canonical_path.clone());
         paths.push(primary.clone());
 
-        // For .gltf assets, also watch a sibling .bin buffer with the same stem if present.
+        for buf_path in &tab.asset.external_buffers {
+            if !paths.contains(buf_path) {
+                paths.push(buf_path.clone());
+            }
+        }
+        // Fallback: also watch a sibling .bin with the same stem if present.
         if primary
             .extension()
             .and_then(|e| e.to_str())
@@ -596,7 +631,15 @@ impl App {
     fn export_active_tab(&mut self, kind: MenuExportKind, path: &Path) {
         let result: Result<(), String> = match kind {
             MenuExportKind::ScreenshotPng => self
-                .capture_screenshot(None, None, false, None, None, Some(path.to_path_buf()))
+                .capture_screenshot(
+                    None,
+                    None,
+                    false,
+                    None,
+                    None,
+                    None,
+                    Some(path.to_path_buf()),
+                )
                 .map(|_| ()),
             MenuExportKind::ReportCardPng => self.export_report_card_png(path),
             MenuExportKind::ReportJson => {
@@ -889,10 +932,17 @@ impl App {
             McpCommand::LoadAsset {
                 path,
                 frame_camera,
+                preset,
                 texture_roots,
                 prefer_ktx2,
             } => {
-                self.load_path(&path, frame_camera, &texture_roots, prefer_ktx2)?;
+                self.load_path(
+                    &path,
+                    frame_camera,
+                    preset.as_deref(),
+                    &texture_roots,
+                    prefer_ktx2,
+                )?;
                 Ok(McpToolOutput::Json(self.state_json()))
             }
             McpCommand::AttachTexture {
@@ -1098,6 +1148,7 @@ impl App {
                 height,
                 include_hud,
                 show_grid,
+                show_open_edges,
                 tight_frame,
                 render_modes,
                 camera_presets,
@@ -1108,6 +1159,7 @@ impl App {
                         width,
                         height,
                         show_grid,
+                        show_open_edges,
                         tight_frame,
                         &render_modes,
                         &camera_presets,
@@ -1119,6 +1171,7 @@ impl App {
                         height,
                         include_hud,
                         show_grid,
+                        show_open_edges,
                         tight_frame,
                         save_path,
                     )
@@ -1126,17 +1179,19 @@ impl App {
             }
             McpCommand::InspectContactSheet {
                 path,
+                preset,
                 texture_roots,
                 prefer_ktx2,
                 width,
                 height,
                 show_grid,
+                show_open_edges,
                 tight_frame,
                 render_modes,
                 camera_presets,
                 save_path,
             } => {
-                self.load_path(&path, true, &texture_roots, prefer_ktx2)?;
+                self.load_path(&path, true, preset.as_deref(), &texture_roots, prefer_ktx2)?;
                 let effective_modes = if render_modes.is_empty() && camera_presets.is_empty() {
                     vec![
                         "pbr_lit".to_string(),
@@ -1151,6 +1206,7 @@ impl App {
                     width,
                     height,
                     show_grid.or(Some(false)),
+                    show_open_edges,
                     tight_frame.or(Some(true)),
                     &effective_modes,
                     &camera_presets,
@@ -1164,6 +1220,9 @@ impl App {
                         if let Some(tab) = self.active_tab() {
                             let fix_plan = build_fix_plan(&tab.asset, &tab.report, &tab.preset);
                             summary["status"] = json!(tab.report.overall);
+                            summary["preset"] = json!(tab.report.preset_name);
+                            summary["preset_source"] = json!(tab.preset_source);
+                            summary["matched_override"] = json!(tab.matched_override);
                             summary["metrics"] = json!(tab.asset.metrics);
                             summary["report"] = json!(tab.report);
                             summary["fix_plan"] = json!(fix_plan);
@@ -1227,12 +1286,14 @@ impl App {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn capture_screenshot(
         &mut self,
         width: Option<u32>,
         height: Option<u32>,
         include_hud: bool,
         show_grid: Option<bool>,
+        show_open_edges: Option<bool>,
         tight_frame: Option<bool>,
         save_path: Option<PathBuf>,
     ) -> Result<McpToolOutput, String> {
@@ -1261,6 +1322,9 @@ impl App {
         let mut settings_copy = self.active_settings();
         if let Some(g) = show_grid {
             settings_copy.show_grid = g;
+        }
+        if let Some(oe) = show_open_edges {
+            settings_copy.show_open_edges = oe;
         }
         let mut shot_viewport_rect = egui::Rect::from_min_size(
             egui::Pos2::ZERO,
@@ -1370,6 +1434,7 @@ impl App {
             "bytes": png_bytes.len(),
             "include_hud": include_hud,
             "show_grid": settings_copy.show_grid,
+            "show_open_edges": settings_copy.show_open_edges,
             "render_mode": settings_copy.render_mode.as_id(),
             "asset": active_name,
             "active_tab_id": active_id,
@@ -1394,6 +1459,7 @@ impl App {
         tile_width: Option<u32>,
         tile_height: Option<u32>,
         show_grid: Option<bool>,
+        show_open_edges: Option<bool>,
         tight_frame: Option<bool>,
         render_mode_ids: &[String],
         camera_preset_ids: &[String],
@@ -1407,6 +1473,14 @@ impl App {
         if let Some(g) = show_grid {
             base_settings.show_grid = g;
         }
+        let open_edges_allowed = self.active_tab().is_some_and(|t| {
+            t.preset.topology.effective_open_edges_severity() == RuleSeverity::Off
+        });
+        base_settings.show_open_edges = match show_open_edges {
+            Some(v) => v,
+            None if open_edges_allowed => false,
+            None => base_settings.show_open_edges,
+        };
         let base_camera = self.active_camera().clone();
         let active_id = self.active_tab_id;
         let active_name = self.active_tab().map(|t| t.asset.name.clone());
@@ -1609,6 +1683,7 @@ impl App {
             "cols": cols,
             "rows": rows,
             "show_grid": base_settings.show_grid,
+            "show_open_edges": base_settings.show_open_edges,
             "tight_frame": use_tight_frame,
             "tiles": tile_meta,
             "bytes": png_bytes.len(),
@@ -2447,7 +2522,7 @@ fn run_headless(args: LaunchArgs) {
     };
 
     for path in &args.initial_paths {
-        if let Err(err) = app.load_path(path, true, &[], None) {
+        if let Err(err) = app.load_path(path, true, None, &[], None) {
             eprintln!("warning: {err}");
         }
     }

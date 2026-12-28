@@ -83,6 +83,7 @@ pub enum McpCommand {
     LoadAsset {
         path: PathBuf,
         frame_camera: bool,
+        preset: Option<PathBuf>,
         texture_roots: Vec<PathBuf>,
         prefer_ktx2: Option<bool>,
     },
@@ -137,6 +138,7 @@ pub enum McpCommand {
         height: Option<u32>,
         include_hud: bool,
         show_grid: Option<bool>,
+        show_open_edges: Option<bool>,
         tight_frame: Option<bool>,
         render_modes: Vec<String>,
         camera_presets: Vec<String>,
@@ -144,11 +146,13 @@ pub enum McpCommand {
     },
     InspectContactSheet {
         path: PathBuf,
+        preset: Option<PathBuf>,
         texture_roots: Vec<PathBuf>,
         prefer_ktx2: Option<bool>,
         width: Option<u32>,
         height: Option<u32>,
         show_grid: Option<bool>,
+        show_open_edges: Option<bool>,
         tight_frame: Option<bool>,
         render_modes: Vec<String>,
         camera_presets: Vec<String>,
@@ -244,7 +248,22 @@ fn handle_connection(
         }
     }
 
-    let mut body = vec![0u8; content_length.min(8 * 1024 * 1024)];
+    const MAX_MCP_BODY_BYTES: usize = 8 * 1024 * 1024;
+    if content_length > MAX_MCP_BODY_BYTES {
+        let resp = jsonrpc_error(
+            Value::Null,
+            -32600,
+            format!("request body {content_length} bytes exceeds {MAX_MCP_BODY_BYTES} byte limit"),
+        );
+        return write_http_response(
+            &mut stream,
+            "413 Payload Too Large",
+            "application/json",
+            resp.to_string().as_bytes(),
+        );
+    }
+
+    let mut body = vec![0u8; content_length];
     if !body.is_empty() {
         reader.read_exact(&mut body)?;
     }
@@ -460,10 +479,15 @@ fn parse_tool_call(name: &str, args: &Value) -> Result<McpCommand, String> {
                         .collect()
                 })
                 .unwrap_or_default();
+            let preset = args
+                .get("preset")
+                .and_then(Value::as_str)
+                .map(PathBuf::from);
             let prefer_ktx2 = args.get("prefer_ktx2").and_then(Value::as_bool);
             Ok(McpCommand::LoadAsset {
                 path: PathBuf::from(path),
                 frame_camera,
+                preset,
                 texture_roots,
                 prefer_ktx2,
             })
@@ -626,6 +650,7 @@ fn parse_tool_call(name: &str, args: &Value) -> Result<McpCommand, String> {
                     .and_then(Value::as_bool)
                     .unwrap_or(true),
                 show_grid: args.get("show_grid").and_then(Value::as_bool),
+                show_open_edges: args.get("show_open_edges").and_then(Value::as_bool),
                 tight_frame: args.get("tight_frame").and_then(Value::as_bool),
                 render_modes,
                 camera_presets,
@@ -640,6 +665,10 @@ fn parse_tool_call(name: &str, args: &Value) -> Result<McpCommand, String> {
                 .get("path")
                 .and_then(Value::as_str)
                 .ok_or_else(|| "missing required string argument 'path'".to_string())?;
+            let preset = args
+                .get("preset")
+                .and_then(Value::as_str)
+                .map(PathBuf::from);
             let texture_roots = args
                 .get("texture_roots")
                 .and_then(Value::as_array)
@@ -672,11 +701,13 @@ fn parse_tool_call(name: &str, args: &Value) -> Result<McpCommand, String> {
                 .unwrap_or_default();
             Ok(McpCommand::InspectContactSheet {
                 path: PathBuf::from(path),
+                preset,
                 texture_roots,
                 prefer_ktx2: args.get("prefer_ktx2").and_then(Value::as_bool),
                 width: args.get("width").and_then(Value::as_u64).map(|v| v as u32),
                 height: args.get("height").and_then(Value::as_u64).map(|v| v as u32),
                 show_grid: args.get("show_grid").and_then(Value::as_bool),
+                show_open_edges: args.get("show_open_edges").and_then(Value::as_bool),
                 tight_frame: args.get("tight_frame").and_then(Value::as_bool),
                 render_modes,
                 camera_presets,
@@ -752,6 +783,10 @@ fn tool_definitions() -> Value {
                     "frame_camera": {
                         "type": "boolean",
                         "description": "Auto-frame the camera around the newly loaded asset (default true)."
+                    },
+                    "preset": {
+                        "type": "string",
+                        "description": "Optional .meshwatch.toml (supports [[overrides]] globs for assets outside the config directory) or .json preset file."
                     },
                     "texture_roots": {
                         "type": "array",
@@ -962,6 +997,10 @@ fn tool_definitions() -> Value {
                         "type": "boolean",
                         "description": "Override visibility of the 1m floor grid and XYZ axes for this capture only (does not alter live viewer state)."
                     },
+                    "show_open_edges": {
+                        "type": "boolean",
+                        "description": "Override visibility of red open-edge and amber non-manifold edge lines for this capture only. On contact sheets, defaults to false when the active preset allows open edges (require_watertight = false)."
+                    },
                     "tight_frame": {
                         "type": "boolean",
                         "description": "Tightly frame the active model's bounding box to fill ~86% of the tile/frame (default true on multi-view contact sheets, false on single-view captures)."
@@ -997,11 +1036,13 @@ fn tool_definitions() -> Value {
                 "type": "object",
                 "properties": {
                     "path": { "type": "string", "description": "Path to a .glb or .gltf file on disk." },
+                    "preset": { "type": "string", "description": "Optional .meshwatch.toml (supports [[overrides]] globs for external packs) or .json preset file." },
                     "texture_roots": { "type": "array", "items": { "type": "string" } },
                     "prefer_ktx2": { "type": "boolean" },
                     "width": { "type": "integer", "minimum": 128, "maximum": 1920, "description": "Per-tile width in pixels (default 640)." },
                     "height": { "type": "integer", "minimum": 128, "maximum": 1920, "description": "Per-tile height in pixels (default 480)." },
                     "show_grid": { "type": "boolean", "description": "Show 1m floor grid and XYZ axes (default false for clean contact sheets)." },
+                    "show_open_edges": { "type": "boolean", "description": "Show red open-edge and amber non-manifold lines (defaults to false when the resolved preset has require_watertight = false)." },
                     "tight_frame": { "type": "boolean", "description": "Tightly frame the model in each tile (default true)." },
                     "render_modes": {
                         "type": "array",
@@ -1130,6 +1171,7 @@ mod tests {
                 "height": 600,
                 "include_hud": false,
                 "show_grid": false,
+                "show_open_edges": false,
                 "tight_frame": true,
                 "render_modes": ["pbr_lit", "normal"],
                 "camera_presets": ["front", "back"]
@@ -1143,6 +1185,7 @@ mod tests {
                 height: Some(600),
                 include_hud: false,
                 show_grid: Some(false),
+                show_open_edges: Some(false),
                 tight_frame: Some(true),
                 ref render_modes,
                 ref camera_presets,
@@ -1171,6 +1214,27 @@ mod tests {
                 turntable: Some(true),
                 ..
             }
+        ));
+
+        let sheet = parse_tool_call(
+            "inspect_contact_sheet",
+            &json!({
+                "path": "/tmp/model.glb",
+                "preset": "/tmp/.meshwatch.toml",
+                "show_open_edges": false,
+                "show_grid": false
+            }),
+        )
+        .unwrap();
+        assert!(matches!(
+            sheet,
+            McpCommand::InspectContactSheet {
+                ref path,
+                preset: Some(ref p),
+                show_grid: Some(false),
+                show_open_edges: Some(false),
+                ..
+            } if path == &PathBuf::from("/tmp/model.glb") && p == &PathBuf::from("/tmp/.meshwatch.toml")
         ));
     }
 }

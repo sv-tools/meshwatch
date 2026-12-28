@@ -350,6 +350,8 @@ pub struct LoadedAsset {
     pub primitives: Vec<MeshPrimitive>,
     pub materials: Vec<MaterialInfo>,
     pub textures: Vec<TextureData>,
+    /// External `.bin` buffer files referenced by `.gltf` assets (empty for self-contained `.glb`).
+    pub external_buffers: Vec<PathBuf>,
     /// External texture URIs referenced by the glTF that could not be found or decoded.
     pub missing_textures: Vec<String>,
     /// External texture URIs that matched more than one distinct file across search roots.

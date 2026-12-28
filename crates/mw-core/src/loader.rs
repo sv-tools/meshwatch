@@ -257,6 +257,21 @@ fn build_loaded_asset(
     options: LoadOptions,
 ) -> Result<LoadedAsset, LoadError> {
     let base_dir = path.as_deref().and_then(Path::parent);
+    let mut external_buffers: Vec<PathBuf> = Vec::new();
+    if let Some(dir) = base_dir {
+        for buf in document.buffers() {
+            if let gltf::buffer::Source::Uri(uri) = buf.source()
+                && !uri.is_empty()
+                && !uri.starts_with("data:")
+            {
+                let decoded_uri = percent_decode(uri);
+                let buf_path = dir.join(decoded_uri);
+                if !external_buffers.contains(&buf_path) {
+                    external_buffers.push(buf_path);
+                }
+            }
+        }
+    }
     let (mut textures, image_remap, missing_textures, ambiguous_textures) = load_document_images(
         &document,
         &buffers,
@@ -431,6 +446,7 @@ fn build_loaded_asset(
         primitives,
         materials,
         textures,
+        external_buffers,
         missing_textures,
         ambiguous_textures,
         metrics,

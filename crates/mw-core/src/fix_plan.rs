@@ -217,9 +217,9 @@ pub fn build_fix_plan(
                         && t.usages.contains(&TextureUsage::Normal)
                 });
                 let ktx_hint = if has_normal {
-                    "toktx --t2 --genmipmap --encode uastc --normal_mode <out_normal.ktx2> <in_normal.png>  # BC5; use --assign_oetf srgb for albedo (BC7)"
+                    "toktx --t2 --genmipmap --encode uastc --normal_mode tmp_nrm.ktx2 <in_nrm.png> && ktx transcode --target bc5 tmp_nrm.ktx2 <out_nrm_bc5.ktx2>  # sRGB albedo -> BC7: toktx --t2 --genmipmap --encode uastc --assign_oetf srgb tmp.ktx2 <in.png> && ktx transcode --target bc7 tmp.ktx2 <out_bc7.ktx2>"
                 } else {
-                    "toktx --t2 --genmipmap --encode uastc --assign_oetf srgb <out.ktx2> <in.png>  # BC7"
+                    "toktx --t2 --genmipmap --encode uastc --assign_oetf srgb tmp.ktx2 <in.png> && ktx transcode --target bc7 tmp.ktx2 <out_bc7.ktx2>"
                 };
                 actions.push(FixAction {
                     rule: check.id.clone(),
@@ -228,14 +228,14 @@ pub fn build_fix_plan(
                         "Compress {count} embedded PNG/JPG texture(s) to KTX2 (BC7/BC5)"
                     ),
                     detail: format!(
-                        "Reduces texture VRAM from {} to {} (saving {}).",
+                        "Reduces texture VRAM from {} to {} (saving {}). Note: `toktx --encode uastc` outputs Basis Universal UASTC which requires transcoding (`ktx transcode --target bc7` / `--target bc5`) for engines that load only native GPU BC7/BC5 blocks.",
                         format_bytes(rgba_bytes),
                         format_bytes(bc_bytes),
                         format_bytes(rgba_bytes.saturating_sub(bc_bytes))
                     ),
                     command_hint: Some(ktx_hint.to_string()),
                     dcc_hint: Some(
-                        "Export external KTX2 (BC7 color/ORM, BC5 normals) or compress textures with KTX-Software (`ktx create` / `toktx`) and enable `[textures] prefer_ktx2 = true`."
+                        "Export external native BC7 (color/ORM) and BC5 (normal) KTX2 textures (transcode UASTC via `ktx transcode --target bc7|bc5` if your engine does not transcode UASTC at runtime), then enable `[textures] prefer_ktx2 = true`."
                             .to_string(),
                     ),
                 });

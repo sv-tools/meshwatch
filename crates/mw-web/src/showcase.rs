@@ -129,6 +129,7 @@ pub fn build_pbr_calibrator_asset() -> LoadedAsset {
         primitives,
         materials,
         textures,
+        external_buffers: Vec::new(),
         missing_textures: Vec::new(),
         ambiguous_textures: Vec::new(),
         animation: None,

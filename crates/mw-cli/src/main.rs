@@ -1,9 +1,9 @@
 use clap::{Parser, Subcommand};
 use mw_core::{
-    CheckStatus, DiffReport, LoadOptions, LoadedAsset, ProjectConfig, ProjectConfigCache,
-    ResolvedPreset, ValidationPreset, ValidationReport, build_fix_plan, diff_paths,
-    embedded_uncompressed_texture_vram, export_asset, format_bytes, load_asset_with_options,
-    resolve_preset_for_asset, validate_asset,
+    CheckStatus, DiffReport, FixAction, LoadOptions, LoadedAsset, ProjectConfig,
+    ProjectConfigCache, ResolvedPreset, ValidationPreset, ValidationReport, build_fix_plan,
+    diff_paths, embedded_uncompressed_texture_vram, export_asset, format_bytes,
+    load_asset_with_options, resolve_preset_for_asset, validate_asset,
 };
 use rayon::prelude::*;
 use std::collections::BTreeMap;
@@ -147,6 +147,10 @@ enum Command {
         #[arg(long)]
         fail_on_regression: bool,
 
+        /// Exit with code 1 if any models present in <OLD> are missing from <NEW>
+        #[arg(long)]
+        fail_on_removed: bool,
+
         /// Emit machine-readable JSON output
         #[arg(long)]
         json: bool,
@@ -184,9 +188,14 @@ enum Command {
         #[arg(long)]
         port: Option<u16>,
 
-        /// Auto-launch meshwatch in headless offscreen GPU mode (no GUI window) when starting on demand
+        /// Auto-launch meshwatch in headless offscreen GPU mode (no GUI window) when starting on demand;
+        /// automatically stops the auto-launched headless process when the MCP client disconnects
         #[arg(long)]
         headless: bool,
+
+        /// Stop the meshwatch process auto-launched by this bridge when stdin closes (always on in --headless mode)
+        #[arg(long)]
+        exit_with_client: bool,
     },
 
     /// Convert/repack a .glb/.gltf asset to .glb (self-contained), .obj, .stl, or .ply
@@ -280,6 +289,7 @@ fn main() -> ExitCode {
             summary,
             top,
             fail_on_regression,
+            fail_on_removed,
             json,
         } => run_diff(
             &old,
@@ -290,6 +300,7 @@ fn main() -> ExitCode {
             summary,
             top,
             fail_on_regression,
+            fail_on_removed,
             json,
         ),
         Command::Inspect {
@@ -303,6 +314,7 @@ fn main() -> ExitCode {
             host,
             port,
             headless,
+            exit_with_client,
         } => {
             let resolved_port = port
                 .or_else(|| {
@@ -315,7 +327,12 @@ fn main() -> ExitCode {
                 || std::env::var("MESHWATCH_HEADLESS")
                     .ok()
                     .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
-            run_mcp_stdio_bridge(&host, resolved_port, use_headless)
+            run_mcp_stdio_bridge(
+                &host,
+                resolved_port,
+                use_headless,
+                use_headless || exit_with_client,
+            )
         }
         Command::Convert {
             input,
@@ -552,7 +569,7 @@ fn run_check_single(
             "report": report,
         });
         if show_fix_plan || !fixes.is_empty() {
-            entry["fix_plan"] = serde_json::json!(fixes);
+            entry["fix_plan"] = serde_json::json!(&fixes);
         }
         if let Some(src) = &resolved.source_path {
             entry["preset_source"] = serde_json::json!(src);
@@ -560,8 +577,14 @@ fn run_check_single(
         if let Some(ov) = resolved.matched_override() {
             entry["matched_override"] = serde_json::json!(ov);
         }
-        let row =
-            BatchRow::from_loaded(path.to_path_buf(), &asset, &resolved.preset, &report, entry);
+        let row = BatchRow::from_loaded(
+            path.to_path_buf(),
+            &asset,
+            &resolved.preset,
+            &report,
+            fixes,
+            entry,
+        );
         let summary_data = build_batch_summary(std::slice::from_ref(&row), top);
         let (passed, warned, failed) = match report.overall {
             CheckStatus::Pass => (1usize, 0usize, 0usize),
@@ -740,6 +763,7 @@ struct BatchRow {
     max_tex: Option<(u32, u32)>,
     metrics: Option<RowMetrics>,
     violations: Vec<RuleViolation>,
+    fix_plan: Vec<FixAction>,
     summary: String,
     json_entry: serde_json::Value,
 }
@@ -750,6 +774,7 @@ impl BatchRow {
         asset: &LoadedAsset,
         preset: &ValidationPreset,
         report: &ValidationReport,
+        fix_plan: Vec<FixAction>,
         json_entry: serde_json::Value,
     ) -> Self {
         let display_name = path
@@ -793,6 +818,7 @@ impl BatchRow {
                 vram_bytes: m.vram.total_vram_bytes,
             }),
             violations,
+            fix_plan,
             summary: summarize_batch_report(report),
             json_entry,
         }
@@ -820,6 +846,7 @@ impl BatchRow {
                 limit: None,
                 summary: msg.clone(),
             }],
+            fix_plan: Vec::new(),
             summary: msg,
             json_entry,
         }
@@ -954,6 +981,7 @@ struct RuleGroupSummary {
     count: usize,
     common_limit: Option<u64>,
     worst: Vec<RuleOffender>,
+    fix_hint: Option<FixAction>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -1017,14 +1045,18 @@ impl BatchSummary {
                         })
                     })
                     .collect();
-                serde_json::json!({
+                let mut entry = serde_json::json!({
                     "rule": g.rule,
                     "label": g.label,
                     "status": g.status,
                     "count": g.count,
                     "limit": g.common_limit,
                     "worst": worst,
-                })
+                });
+                if let Some(hint) = &g.fix_hint {
+                    entry["fix_plan"] = serde_json::json!(hint);
+                }
+                entry
             })
             .collect();
         serde_json::json!({
@@ -1036,8 +1068,14 @@ impl BatchSummary {
 
 fn build_batch_summary(rows: &[BatchRow], top: usize) -> BatchSummary {
     let mut peaks = BatchPeaks::default();
+    struct RuleGroupAcc {
+        label: String,
+        offenders: Vec<RuleOffender>,
+        fix_hint: Option<FixAction>,
+    }
+
     // Key: (rule_id, status) so FAIL and WARN for the same rule stay clearly separated.
-    let mut grouped: BTreeMap<(String, CheckStatus), (String, Vec<RuleOffender>)> = BTreeMap::new();
+    let mut grouped: BTreeMap<(String, CheckStatus), RuleGroupAcc> = BTreeMap::new();
 
     for row in rows {
         if let Some(m) = row.metrics {
@@ -1062,20 +1100,45 @@ fn build_batch_summary(rows: &[BatchRow], top: usize) -> BatchSummary {
         for v in &row.violations {
             let entry = grouped
                 .entry((v.rule.clone(), v.status))
-                .or_insert_with(|| (v.label.clone(), Vec::new()));
-            entry.1.push(RuleOffender {
+                .or_insert_with(|| RuleGroupAcc {
+                    label: v.label.clone(),
+                    offenders: Vec::new(),
+                    fix_hint: None,
+                });
+            entry.offenders.push(RuleOffender {
                 asset: row.display_name.clone(),
                 path: row.path.clone(),
                 value: v.value,
                 limit: v.limit,
                 summary: v.summary.clone(),
             });
+            if let Some(action) = row
+                .fix_plan
+                .iter()
+                .find(|a| a.rule == v.rule && a.severity == v.status)
+            {
+                // Prefer an action that has a command_hint (e.g., normal_mode + sRGB BC7 hint).
+                let replace = match &entry.fix_hint {
+                    None => true,
+                    Some(existing) => {
+                        existing.command_hint.is_none() && action.command_hint.is_some()
+                    }
+                };
+                if replace {
+                    entry.fix_hint = Some(action.clone());
+                }
+            }
         }
     }
 
     let mut by_rule: Vec<RuleGroupSummary> = grouped
         .into_iter()
-        .map(|((rule, status), (label, mut offenders))| {
+        .map(|((rule, status), acc)| {
+            let RuleGroupAcc {
+                label,
+                mut offenders,
+                fix_hint,
+            } = acc;
             let count = offenders.len();
             let first_limit = offenders.first().and_then(|o| o.limit);
             let common_limit =
@@ -1098,6 +1161,7 @@ fn build_batch_summary(rows: &[BatchRow], top: usize) -> BatchSummary {
                 count,
                 common_limit,
                 worst: offenders,
+                fix_hint,
             }
         })
         .collect();
@@ -1113,6 +1177,7 @@ fn build_batch_summary(rows: &[BatchRow], top: usize) -> BatchSummary {
     BatchSummary { by_rule, peaks }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn print_batch_summary(
     preset_label: &str,
     total: usize,
@@ -1120,6 +1185,7 @@ fn print_batch_summary(
     warned: usize,
     failed: usize,
     summary: &BatchSummary,
+    show_fix_plan: bool,
     use_color: bool,
 ) {
     println!("meshwatch batch summary — {total} asset(s) (Preset: {preset_label})");
@@ -1168,6 +1234,14 @@ fn print_batch_summary(
             }
             if group.count > group.worst.len() {
                 println!("    ... and {} more", group.count - group.worst.len());
+            }
+            if show_fix_plan && let Some(fix) = &group.fix_hint {
+                if let Some(cmd) = &fix.command_hint {
+                    println!("    Cmd:  {cmd}");
+                }
+                if let Some(dcc) = &fix.dcc_hint {
+                    println!("    Fix:  {dcc}");
+                }
             }
         }
     }
@@ -1259,11 +1333,19 @@ fn run_check_batch(
     top: usize,
     json: bool,
 ) -> ExitCode {
+    struct BatchJob<'a> {
+        file: &'a PathBuf,
+        display_name: String,
+        resolved: Result<(ResolvedPreset, Vec<PathBuf>), String>,
+    }
+
     let mut saw_project_config = false;
     let mut config_cache = ProjectConfigCache::default();
+    let mut roots_cache: std::collections::HashMap<(Option<PathBuf>, Vec<String>), Vec<PathBuf>> =
+        std::collections::HashMap::new();
 
-    // Resolve presets sequentially first so ProjectConfigCache reuses directory lookups lock-free.
-    let jobs: Vec<(&PathBuf, String, Result<ResolvedPreset, String>)> = files
+    // Resolve presets sequentially first so ProjectConfigCache and search_roots glob expansion are reused lock-free.
+    let jobs: Vec<BatchJob<'_>> = files
         .iter()
         .map(|file| {
             let display_name = file
@@ -1290,22 +1372,45 @@ fn run_check_batch(
                             file.display()
                         )
                     }),
-            };
-            if let Ok(r) = &resolved
-                && r.source_path.is_some()
-            {
-                saw_project_config = true;
             }
-            (file, display_name, resolved)
+            .map(|r| {
+                if r.source_path.is_some() {
+                    saw_project_config = true;
+                }
+                let cache_key = (
+                    r.source_path.clone(),
+                    r.preset.textures.search_roots.clone(),
+                );
+                let mut texture_roots = roots_cache
+                    .entry(cache_key)
+                    .or_insert_with(|| r.resolved_texture_roots())
+                    .clone();
+                for root in cli_texture_roots {
+                    if !texture_roots.contains(root) {
+                        texture_roots.push(root.clone());
+                    }
+                }
+                (r, texture_roots)
+            });
+            BatchJob {
+                file,
+                display_name,
+                resolved,
+            }
         })
         .collect();
 
     // Parse & validate all assets in parallel while preserving deterministic input order.
     let rows: Vec<BatchRow> = jobs
         .into_par_iter()
-        .map(|(file, display_name, resolved)| {
-            let resolved = match resolved {
-                Ok(r) => r,
+        .map(|job| {
+            let BatchJob {
+                file,
+                display_name,
+                resolved,
+            } = job;
+            let (resolved, texture_roots) = match resolved {
+                Ok(pair) => pair,
                 Err(err) => {
                     let json_entry = serde_json::json!({
                         "asset": display_name,
@@ -1317,7 +1422,6 @@ fn run_check_batch(
                 }
             };
 
-            let texture_roots = collect_texture_roots(&resolved, cli_texture_roots);
             let load_opts = LoadOptions::metadata_only_with_roots(texture_roots)
                 .with_prefer_ktx2(resolved.preset.textures.prefer_ktx2);
             match load_asset_with_options(file, load_opts) {
@@ -1334,11 +1438,13 @@ fn run_check_batch(
                         "ambiguous_textures": asset.ambiguous_textures,
                         "report": report,
                     });
-                    if show_fix_plan {
-                        let fixes = build_fix_plan(&asset, &report, &resolved.preset);
-                        if !fixes.is_empty() {
-                            json_entry["fix_plan"] = serde_json::json!(fixes);
-                        }
+                    let fixes = if show_fix_plan {
+                        build_fix_plan(&asset, &report, &resolved.preset)
+                    } else {
+                        Vec::new()
+                    };
+                    if !fixes.is_empty() {
+                        json_entry["fix_plan"] = serde_json::json!(&fixes);
                     }
                     if let Some(src) = &resolved.source_path {
                         json_entry["preset_source"] = serde_json::json!(src);
@@ -1351,6 +1457,7 @@ fn run_check_batch(
                         &asset,
                         &resolved.preset,
                         &report,
+                        fixes,
                         json_entry,
                     )
                 }
@@ -1414,6 +1521,7 @@ fn run_check_batch(
             warned,
             failed,
             &summary_data,
+            show_fix_plan,
             use_ansi_color(),
         );
     } else {
@@ -1509,6 +1617,29 @@ fn run_check_batch(
             warned,
             failed
         );
+        if show_fix_plan {
+            let rule_fixes: Vec<&RuleGroupSummary> = summary_data
+                .by_rule
+                .iter()
+                .filter(|g| g.fix_hint.is_some())
+                .collect();
+            if !rule_fixes.is_empty() {
+                println!("\nFix Plan (by rule):");
+                for group in rule_fixes {
+                    let badge = format_badge(group.status, use_color);
+                    let noun = if group.count == 1 { "model" } else { "models" };
+                    println!("  {badge} {} ({} {noun})", group.rule, group.count);
+                    if let Some(fix) = &group.fix_hint {
+                        if let Some(cmd) = &fix.command_hint {
+                            println!("    Cmd:  {cmd}");
+                        }
+                        if let Some(dcc) = &fix.dcc_hint {
+                            println!("    Fix:  {dcc}");
+                        }
+                    }
+                }
+            }
+        }
     }
 
     let any_failed = failed > 0 || (strict && warned > 0);
@@ -1819,6 +1950,7 @@ fn run_diff(
     summary_only: bool,
     top: usize,
     fail_on_regression: bool,
+    fail_on_removed: bool,
     json: bool,
 ) -> ExitCode {
     let explicit_config = match preset_path {
@@ -1859,7 +1991,9 @@ fn run_diff(
         print_diff_report(&report, summary_only, use_ansi_color());
     }
 
-    if fail_on_regression && report.has_regressions() {
+    let regressed = fail_on_regression && report.has_regressions();
+    let removed_fail = fail_on_removed && report.has_removals();
+    if regressed || removed_fail {
         ExitCode::from(1)
     } else {
         ExitCode::SUCCESS
@@ -1896,14 +2030,20 @@ fn print_diff_report(report: &DiffReport, summary_only: bool, use_color: bool) {
         report.old_root.display(),
         report.new_root.display()
     );
+    let metric_modified = report
+        .changed_count
+        .saturating_sub(report.content_changed_count);
+    let mod_summary = if report.content_changed_count > 0 {
+        format!(
+            "{metric_modified} modified, {} content changed",
+            report.content_changed_count
+        )
+    } else {
+        format!("{} modified", report.changed_count)
+    };
     println!(
-        "Models:    {} -> {} ({} added, {} removed, {} modified, {} unchanged)",
-        o.assets,
-        n.assets,
-        report.added_count,
-        report.removed_count,
-        report.changed_count,
-        report.unchanged_count
+        "Models:    {} -> {} ({} added, {} removed, {mod_summary}, {} unchanged)",
+        o.assets, n.assets, report.added_count, report.removed_count, report.unchanged_count
     );
     println!(
         "Status:    pass {} -> {} | warn {} -> {} | fail {} -> {}",
@@ -1982,6 +2122,13 @@ fn print_diff_report(report: &DiffReport, summary_only: bool, use_color: bool) {
         }
     }
 
+    if summary_only && !report.content_changed.is_empty() {
+        println!("\nContent Changed ({}):", report.content_changed.len());
+        for key in &report.content_changed {
+            println!("  content changed  {key}");
+        }
+    }
+
     if !summary_only {
         let changed: Vec<_> = report
             .models
@@ -1998,9 +2145,14 @@ fn print_diff_report(report: &DiffReport, summary_only: bool, use_color: bool) {
                     (Some(a), None) => format!("-{}", a.label()),
                     (None, None) => "-".to_string(),
                 };
+                let change_label = if m.change == "content_changed" {
+                    "content changed"
+                } else {
+                    m.change.as_str()
+                };
                 println!(
-                    "  {:<9}  {:<10}  tris {:>8}  vram {:>11}  {}",
-                    m.change,
+                    "  {:<15}  {:<10}  tris {:>8}  vram {:>11}  {}",
+                    change_label,
                     status_str,
                     format_signed_count(m.triangle_delta),
                     format_signed_bytes(m.vram_delta),
@@ -2011,9 +2163,21 @@ fn print_diff_report(report: &DiffReport, summary_only: bool, use_color: bool) {
     }
 }
 
-fn run_mcp_stdio_bridge(host: &str, port: u16, headless: bool) -> ExitCode {
+struct ChildGuard(Option<std::process::Child>);
+
+impl Drop for ChildGuard {
+    fn drop(&mut self) {
+        if let Some(mut child) = self.0.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+}
+
+fn run_mcp_stdio_bridge(host: &str, port: u16, headless: bool, stop_on_exit: bool) -> ExitCode {
     let stdin = io::stdin();
     let mut stdout = io::stdout();
+    let mut child_guard = ChildGuard(None);
 
     for line_res in stdin.lock().lines() {
         let Ok(line) = line_res else {
@@ -2036,7 +2200,10 @@ fn run_mcp_stdio_bridge(host: &str, port: u16, headless: bool) -> ExitCode {
         let mut resp = post_jsonrpc(host, port, trimmed.as_bytes());
         if resp.is_err() {
             if method == "tools/call" && host == "127.0.0.1" {
-                if ensure_app_running(port, headless).is_ok() {
+                if let Ok(child) = ensure_app_running(port, headless) {
+                    if stop_on_exit {
+                        child_guard.0 = Some(child);
+                    }
                     resp = post_jsonrpc(host, port, trimmed.as_bytes());
                 }
             } else if let Some(local) =
@@ -2078,10 +2245,11 @@ fn run_mcp_stdio_bridge(host: &str, port: u16, headless: bool) -> ExitCode {
         }
     }
 
+    drop(child_guard);
     ExitCode::SUCCESS
 }
 
-fn ensure_app_running(port: u16, headless: bool) -> Result<(), String> {
+fn ensure_app_running(port: u16, headless: bool) -> Result<std::process::Child, String> {
     let exe = std::env::current_exe().map_err(|e| e.to_string())?;
     let app_bin = exe.with_file_name("meshwatch");
     if !app_bin.exists() {
@@ -2092,7 +2260,8 @@ fn ensure_app_running(port: u16, headless: bool) -> Result<(), String> {
     if headless {
         cmd.arg("--headless");
     }
-    cmd.arg("--mcp-port")
+    let mut child = cmd
+        .arg("--mcp-port")
         .arg(port.to_string())
         .stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -2104,11 +2273,13 @@ fn ensure_app_running(port: u16, headless: bool) -> Result<(), String> {
     while Instant::now() < deadline {
         if TcpStream::connect(("127.0.0.1", port)).is_ok() {
             thread::sleep(Duration::from_millis(120));
-            return Ok(());
+            return Ok(child);
         }
         thread::sleep(Duration::from_millis(80));
     }
 
+    let _ = child.kill();
+    let _ = child.wait();
     Err(format!(
         "meshwatch did not start listening on 127.0.0.1:{port} within 5s"
     ))
@@ -2169,6 +2340,7 @@ fn fallback_tool_definitions() -> serde_json::Value {
                 "properties": {
                     "path": { "type": "string", "description": "Path to a .glb or .gltf file on disk." },
                     "frame_camera": { "type": "boolean", "description": "Auto-frame the camera around the newly loaded asset (default true)." },
+                    "preset": { "type": "string", "description": "Optional .meshwatch.toml (supports [[overrides]]) or .json preset file." },
                     "texture_roots": { "type": "array", "items": { "type": "string" } },
                     "prefer_ktx2": { "type": "boolean", "description": "Prefer a sibling .ktx2 texture when glTF references .png/.jpg." }
                 },
@@ -2283,6 +2455,7 @@ fn fallback_tool_definitions() -> serde_json::Value {
                     "height": { "type": "integer", "minimum": 64, "maximum": 2160 },
                     "include_hud": { "type": "boolean" },
                     "show_grid": { "type": "boolean" },
+                    "show_open_edges": { "type": "boolean" },
                     "tight_frame": { "type": "boolean" },
                     "render_modes": {
                         "type": "array",
@@ -2304,11 +2477,13 @@ fn fallback_tool_definitions() -> serde_json::Value {
                 "type": "object",
                 "properties": {
                     "path": { "type": "string" },
+                    "preset": { "type": "string" },
                     "texture_roots": { "type": "array", "items": { "type": "string" } },
                     "prefer_ktx2": { "type": "boolean" },
                     "width": { "type": "integer", "minimum": 128, "maximum": 1920 },
                     "height": { "type": "integer", "minimum": 128, "maximum": 1920 },
                     "show_grid": { "type": "boolean" },
+                    "show_open_edges": { "type": "boolean" },
                     "tight_frame": { "type": "boolean" },
                     "render_modes": {
                         "type": "array",
@@ -2347,7 +2522,7 @@ fn fallback_tool_definitions() -> serde_json::Value {
 fn post_jsonrpc(host: &str, port: u16, body: &[u8]) -> Result<Option<Vec<u8>>, String> {
     let addr = format!("{host}:{port}");
     let mut stream = TcpStream::connect(&addr).map_err(|e| e.to_string())?;
-    let _ = stream.set_read_timeout(Some(Duration::from_secs(15)));
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(35)));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(10)));
 
     let req = format!(
@@ -2398,14 +2573,20 @@ fn post_jsonrpc(host: &str, port: u16, body: &[u8]) -> Result<Option<Vec<u8>>, S
         return Ok(None);
     }
 
+    const MAX_RESP_BYTES: usize = 64 * 1024 * 1024;
     let mut resp_body = Vec::new();
     if let Some(len) = content_length {
-        resp_body.resize(len, 0);
+        if len > MAX_RESP_BYTES {
+            return Err(format!("response body {len} bytes exceeds limit"));
+        }
+        resp_body.reserve_exact(len);
         reader
-            .read_exact(&mut resp_body)
+            .take(len as u64)
+            .read_to_end(&mut resp_body)
             .map_err(|e| e.to_string())?;
     } else {
         reader
+            .take(MAX_RESP_BYTES as u64)
             .read_to_end(&mut resp_body)
             .map_err(|e| e.to_string())?;
     }

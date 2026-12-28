@@ -390,5 +390,128 @@ fn cli_diff_compares_packs_and_files_for_deltas_and_regressions() {
     assert!(fix_stdout.contains("Fix Plan:"), "stdout={fix_stdout}");
     assert!(fix_stdout.contains("Blender:"), "stdout={fix_stdout}");
 
+    // Batch check --summary --fix-plan prints per-rule hints (not silently ignored)
+    let out_sum_fix = Command::new(cli_bin())
+        .args([
+            "check",
+            "-r",
+            new_pack.to_str().unwrap(),
+            "--summary",
+            "--fix-plan",
+        ])
+        .output()
+        .expect("run check --summary --fix-plan");
+    assert_eq!(out_sum_fix.status.code(), Some(1));
+    let sum_fix_stdout = String::from_utf8_lossy(&out_sum_fix.stdout);
+    assert!(
+        sum_fix_stdout.contains("Fix:") && sum_fix_stdout.contains("Blender:"),
+        "expected per-rule fix hints in --summary --fix-plan, got:\n{sum_fix_stdout}"
+    );
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn cli_diff_detects_content_only_byte_changes_and_fail_on_removed() {
+    let tmp = std::env::temp_dir().join("meshwatch_cli_diff_content_hash_test");
+    let old_pack = tmp.join("old_pack");
+    let new_pack = tmp.join("new_pack");
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(&old_pack).unwrap();
+    std::fs::create_dir_all(&new_pack).unwrap();
+
+    let valid = workspace_root().join("assets/cube_valid.glb");
+    let orig_bytes = std::fs::read(&valid).unwrap();
+
+    // Flip one trailing padding/comment byte inside the JSON chunk (or alter a non-metric float)
+    // while keeping valid GLB structure and identical vertex/triangle/texture counts.
+    let mut patched = orig_bytes.clone();
+    // GLB header (12 bytes) + chunk 0 header (8 bytes): length (u32 LE) at 12..16, type "JSON" at 16..20.
+    let json_len = u32::from_le_bytes(patched[12..16].try_into().unwrap()) as usize;
+    let json_slice = &mut patched[20..20 + json_len];
+    // Find a space inside the JSON chunk and replace with a tab (still valid JSON, same length, 1 byte changed!)
+    let space_pos = json_slice
+        .iter()
+        .rposition(|&b| b == b' ')
+        .expect("at least one space in GLB JSON chunk");
+    json_slice[space_pos] = b'\t';
+
+    std::fs::write(old_pack.join("same.glb"), &orig_bytes).unwrap();
+    std::fs::write(old_pack.join("tweaked.glb"), &orig_bytes).unwrap();
+    std::fs::write(old_pack.join("only_in_old.glb"), &orig_bytes).unwrap();
+
+    std::fs::write(new_pack.join("same.glb"), &orig_bytes).unwrap();
+    std::fs::write(new_pack.join("tweaked.glb"), &patched).unwrap();
+
+    // Without --fail-on-removed, removing a model with no new failures exits 0
+    let out_ok = Command::new(cli_bin())
+        .args([
+            "diff",
+            old_pack.to_str().unwrap(),
+            new_pack.to_str().unwrap(),
+            "--fail-on-regression",
+        ])
+        .output()
+        .expect("run diff --fail-on-regression");
+    assert_eq!(out_ok.status.code(), Some(0));
+    let stdout = String::from_utf8_lossy(&out_ok.stdout);
+    assert!(
+        stdout.contains("content changed") && stdout.contains("tweaked.glb"),
+        "expected content changed for tweaked.glb, got:\n{stdout}"
+    );
+
+    // With --fail-on-removed, missing only_in_old.glb exits 1
+    let out_rem = Command::new(cli_bin())
+        .args([
+            "diff",
+            old_pack.to_str().unwrap(),
+            new_pack.to_str().unwrap(),
+            "--fail-on-removed",
+            "--json",
+        ])
+        .output()
+        .expect("run diff --fail-on-removed --json");
+    assert_eq!(out_rem.status.code(), Some(1));
+    let parsed: serde_json::Value = serde_json::from_slice(&out_rem.stdout).unwrap();
+    assert_eq!(parsed["removed_count"], 1);
+    assert_eq!(parsed["content_changed_count"], 1);
+    assert_eq!(parsed["unchanged_count"], 1);
+    assert_eq!(parsed["content_changed"][0], "tweaked.glb");
+    let tweaked = parsed["models"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["key"] == "tweaked.glb")
+        .unwrap();
+    assert_eq!(tweaked["change"], "content_changed");
+
+    // Also verify external texture byte change (same dimensions & format, different pixels) is detected
+    let tex_old = tmp.join("tex_old");
+    let tex_new = tmp.join("tex_new");
+    std::fs::create_dir_all(&tex_old).unwrap();
+    std::fs::create_dir_all(&tex_new).unwrap();
+    let open_box_bytes =
+        std::fs::read(workspace_root().join("assets/open_box_issues.glb")).unwrap();
+    std::fs::write(tex_old.join("prop.glb"), &open_box_bytes).unwrap();
+    std::fs::write(tex_new.join("prop.glb"), &open_box_bytes).unwrap();
+    let img_a = image::RgbaImage::from_pixel(4, 4, image::Rgba([255, 0, 0, 255]));
+    let img_b = image::RgbaImage::from_pixel(4, 4, image::Rgba([0, 255, 0, 255]));
+    img_a.save(tex_old.join("prop_albedo.png")).unwrap();
+    img_b.save(tex_new.join("prop_albedo.png")).unwrap();
+
+    let out_tex = Command::new(cli_bin())
+        .args([
+            "diff",
+            tex_old.to_str().unwrap(),
+            tex_new.to_str().unwrap(),
+            "--json",
+        ])
+        .output()
+        .expect("run diff on external texture byte change");
+    assert_eq!(out_tex.status.code(), Some(0));
+    let parsed_tex: serde_json::Value = serde_json::from_slice(&out_tex.stdout).unwrap();
+    assert_eq!(parsed_tex["content_changed_count"], 1);
+    assert_eq!(parsed_tex["content_changed"][0], "prop.glb");
+
     let _ = std::fs::remove_dir_all(&tmp);
 }
