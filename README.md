@@ -73,3 +73,7 @@ cargo test --workspace
 ## License
 
 Source-available under the [Meshwatch Small Business & Indie License](LICENSE.md) (adapted from PolyForm Small Business 1.0.0): free for individuals, students, noncommercial use, and indie/small businesses with **fewer than 10 individuals** and **less than $10,000 USD annual gross revenue**. Larger commercial use requires a paid license — contact Sergey Vilgelm at https://vilgelm.com.
+
+## Contributing
+
+By submitting a pull request or other contribution, you agree to the Contributor License Agreement in [CONTRIBUTING.md](CONTRIBUTING.md), granting Sergey Vilgelm full rights to use, modify, sublicense, and relicense your contribution (including under commercial licenses).
