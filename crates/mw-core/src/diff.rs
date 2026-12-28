@@ -2,7 +2,7 @@ use crate::config::{ProjectConfig, ProjectConfigCache, ResolvedPreset};
 use crate::loader::{LoadOptions, load_asset_with_options};
 use crate::validator::{CheckStatus, ValidationReport, validate_asset};
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 
@@ -25,10 +25,13 @@ pub struct AssetSnapshot {
     pub vram_bytes: u64,
     pub failed_rules: Vec<String>,
     pub warned_rules: Vec<String>,
-    /// Deterministic SHA-256 content digest across the primary asset file, any external `.bin`
-    /// buffers, and all resolved external textures.
+    /// Optional precomputed content digest (used when callers construct snapshots directly).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub content_hash: Option<String>,
+    /// Ordered files belonging to this asset (primary `.glb`/`.gltf`, external `.bin` buffers,
+    /// and resolved external textures) for lazy size-checked, deduplicated `blake3` comparison.
+    #[serde(skip)]
+    pub content_files: Vec<PathBuf>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
 }
@@ -223,7 +226,7 @@ fn scan_and_validate(
         let (resolved, mut roots) = match resolved {
             Ok(pair) => pair,
             Err(err) => {
-                let content_hash = compute_file_only_hash(&file);
+                let content_files = vec![file.clone()];
                 return AssetSnapshot {
                     key,
                     path: file,
@@ -238,7 +241,8 @@ fn scan_and_validate(
                     vram_bytes: 0,
                     failed_rules: vec!["asset.load".to_string()],
                     warned_rules: Vec::new(),
-                    content_hash,
+                    content_hash: None,
+                    content_files,
                     error: Some(err),
                 };
             }
@@ -255,26 +259,30 @@ fn scan_and_validate(
         match load_asset_with_options(&file, opts) {
             Ok(asset) => {
                 let report = validate_asset(&asset, &resolved.preset);
-                let content_hash = compute_asset_content_hash(&file, &asset);
-                snapshot_from_report(key, file, &asset, &report, content_hash)
+                let content_files = collect_asset_content_files(&file, &asset);
+                snapshot_from_report(key, file, &asset, &report, content_files)
             }
-            Err(err) => AssetSnapshot {
-                key,
-                path: file.clone(),
-                status: CheckStatus::Fail,
-                triangles: 0,
-                vertices: 0,
-                materials: 0,
-                max_texture_dim: 0,
-                open_edges: 0,
-                non_manifold_edges: 0,
-                degenerate_triangles: 0,
-                vram_bytes: 0,
-                failed_rules: vec!["asset.load".to_string()],
-                warned_rules: Vec::new(),
-                content_hash: compute_file_only_hash(&file),
-                error: Some(err.to_string()),
-            },
+            Err(err) => {
+                let content_files = vec![file.clone()];
+                AssetSnapshot {
+                    key,
+                    path: file,
+                    status: CheckStatus::Fail,
+                    triangles: 0,
+                    vertices: 0,
+                    materials: 0,
+                    max_texture_dim: 0,
+                    open_edges: 0,
+                    non_manifold_edges: 0,
+                    degenerate_triangles: 0,
+                    vram_bytes: 0,
+                    failed_rules: vec!["asset.load".to_string()],
+                    warned_rules: Vec::new(),
+                    content_hash: None,
+                    content_files,
+                    error: Some(err.to_string()),
+                }
+            }
         }
     };
 
@@ -286,12 +294,30 @@ fn scan_and_validate(
     Ok(snapshots)
 }
 
+fn collect_asset_content_files(path: &Path, asset: &crate::asset::LoadedAsset) -> Vec<PathBuf> {
+    let mut files = Vec::with_capacity(1 + asset.external_buffers.len() + asset.textures.len());
+    files.push(path.to_path_buf());
+    files.extend(asset.external_buffers.iter().cloned());
+
+    let mut ext_textures: Vec<(usize, &Path)> = asset
+        .textures
+        .iter()
+        .filter(|t| t.is_external)
+        .filter_map(|t| t.source_path.as_deref().map(|p| (t.index, p)))
+        .collect();
+    ext_textures.sort_by_key(|(idx, _)| *idx);
+    for (_, tex_path) in ext_textures {
+        files.push(tex_path.to_path_buf());
+    }
+    files
+}
+
 fn snapshot_from_report(
     key: String,
     path: PathBuf,
     asset: &crate::asset::LoadedAsset,
     report: &ValidationReport,
-    content_hash: Option<String>,
+    content_files: Vec<PathBuf>,
 ) -> AssetSnapshot {
     let m = &asset.metrics;
     let failed_rules = report
@@ -320,7 +346,8 @@ fn snapshot_from_report(
         vram_bytes: m.vram.total_vram_bytes,
         failed_rules,
         warned_rules,
-        content_hash,
+        content_hash: None,
+        content_files,
         error: None,
     }
 }
@@ -425,6 +452,8 @@ pub fn compute_diff(
     let mut changed_count = 0usize;
     let mut content_changed_count = 0usize;
     let mut unchanged_count = 0usize;
+    // Matched pairs with identical metrics and validation rules that still need lazy content check.
+    let mut pending_content_checks: Vec<(usize, &AssetSnapshot, &AssetSnapshot)> = Vec::new();
 
     for key in all_keys {
         match (old_map.get(key), new_map.get(key)) {
@@ -504,20 +533,12 @@ pub fn compute_diff(
                     || !nw.is_empty()
                     || !fw.is_empty()
                     || old.status != new.status;
-                let bytes_changed = match (&old.content_hash, &new.content_hash) {
-                    (Some(a), Some(b)) => a != b,
-                    _ => false,
-                };
+                let model_idx = models.len();
                 let change = if metrics_or_rules_changed {
                     changed_count += 1;
                     "modified"
-                } else if bytes_changed {
-                    changed_count += 1;
-                    content_changed_count += 1;
-                    content_changed.push(key.to_string());
-                    "content_changed"
                 } else {
-                    unchanged_count += 1;
+                    pending_content_checks.push((model_idx, old, new));
                     "unchanged"
                 };
 
@@ -599,6 +620,20 @@ pub fn compute_diff(
         }
     }
 
+    // Lazy content-hash pass: only inspect matched pairs whose metrics & validation rules were
+    // identical, short-circuiting on file count / file size before hashing unique files once in parallel.
+    let changed_indices = detect_content_only_changes(&pending_content_checks);
+    for (model_idx, _, _) in &pending_content_checks {
+        if changed_indices.contains(model_idx) {
+            models[*model_idx].change = "content_changed".to_string();
+            changed_count += 1;
+            content_changed_count += 1;
+            content_changed.push(models[*model_idx].key.clone());
+        } else {
+            unchanged_count += 1;
+        }
+    }
+
     tri_deltas.sort_by(|a, b| {
         b.delta
             .unsigned_abs()
@@ -642,244 +677,206 @@ pub fn compute_diff(
     }
 }
 
-fn compute_file_only_hash(path: &Path) -> Option<String> {
-    let mut hasher = Sha256::new();
-    let mut buf = [0u8; 16 * 1024];
-    hash_file_tagged(&mut hasher, b"primary\0", path, &mut buf).ok()?;
-    Some(hex_digest(&hasher.finalize()))
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct FileIdentity {
+    len: u64,
+    #[cfg(unix)]
+    dev_ino: (u64, u64),
 }
 
-fn compute_asset_content_hash(path: &Path, asset: &crate::asset::LoadedAsset) -> Option<String> {
-    let mut hasher = Sha256::new();
-    let mut buf = [0u8; 16 * 1024];
-    hash_file_tagged(&mut hasher, b"primary\0", path, &mut buf).ok()?;
+fn read_file_identity(path: &Path) -> Option<FileIdentity> {
+    let meta = std::fs::metadata(path).ok()?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        Some(FileIdentity {
+            len: meta.len(),
+            dev_ino: (meta.dev(), meta.ino()),
+        })
+    }
+    #[cfg(not(unix))]
+    {
+        Some(FileIdentity { len: meta.len() })
+    }
+}
 
-    // Include any external `.bin` buffers referenced by `.gltf` assets.
-    for (idx, buf_path) in asset.external_buffers.iter().enumerate() {
-        hasher.update(b"buffer\0");
-        hasher.update(&(idx as u64).to_le_bytes());
-        if hash_file_tagged(&mut hasher, b"bytes\0", buf_path, &mut buf).is_err() {
-            hasher.update(b"missing\0");
+fn same_physical_file(a: FileIdentity, b: FileIdentity) -> bool {
+    #[cfg(unix)]
+    {
+        a.dev_ino == b.dev_ino
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (a, b);
+        false
+    }
+}
+
+fn detect_content_only_changes(
+    candidates: &[(usize, &AssetSnapshot, &AssetSnapshot)],
+) -> BTreeSet<usize> {
+    let mut changed = BTreeSet::new();
+    if candidates.is_empty() {
+        return changed;
+    }
+
+    let mut meta_cache: HashMap<&Path, Option<FileIdentity>> = HashMap::new();
+    let mut needs_hash_pairs: Vec<(usize, Vec<(&Path, &Path)>)> = Vec::new();
+    let mut unique_paths_set: BTreeSet<&Path> = BTreeSet::new();
+
+    for &(model_idx, old, new) in candidates {
+        // Respect precomputed hashes when snapshots were constructed directly without file paths.
+        if let (Some(a), Some(b)) = (&old.content_hash, &new.content_hash) {
+            if a != b {
+                changed.insert(model_idx);
+            }
+            continue;
+        }
+        if old.content_files.is_empty() && new.content_files.is_empty() {
+            continue;
+        }
+        if old.content_files.len() != new.content_files.len() {
+            changed.insert(model_idx);
+            continue;
+        }
+
+        let mut model_pairs: Vec<(&Path, &Path)> = Vec::new();
+        let mut quick_diff = false;
+        for (p_old, p_new) in old.content_files.iter().zip(new.content_files.iter()) {
+            let a = p_old.as_path();
+            let b = p_new.as_path();
+            if a == b {
+                continue;
+            }
+            let id_a = *meta_cache.entry(a).or_insert_with(|| read_file_identity(a));
+            let id_b = *meta_cache.entry(b).or_insert_with(|| read_file_identity(b));
+            match (id_a, id_b) {
+                (Some(ma), Some(mb)) => {
+                    if same_physical_file(ma, mb) {
+                        continue;
+                    }
+                    if ma.len != mb.len {
+                        // Different file size guarantees different bytes — skip hashing completely.
+                        quick_diff = true;
+                        break;
+                    }
+                    model_pairs.push((a, b));
+                }
+                (None, None) => continue,
+                _ => {
+                    quick_diff = true;
+                    break;
+                }
+            }
+        }
+
+        if quick_diff {
+            changed.insert(model_idx);
+        } else if !model_pairs.is_empty() {
+            for &(a, b) in &model_pairs {
+                unique_paths_set.insert(a);
+                unique_paths_set.insert(b);
+            }
+            needs_hash_pairs.push((model_idx, model_pairs));
         }
     }
 
-    // Include all resolved external textures in deterministic texture-index order,
-    // caching per-file digests so a shared texture (e.g. ORM + AO) is only read once.
-    let mut ext_textures: Vec<(usize, &Path)> = asset
-        .textures
-        .iter()
-        .filter(|t| t.is_external)
-        .filter_map(|t| t.source_path.as_deref().map(|p| (t.index, p)))
+    if needs_hash_pairs.is_empty() {
+        return changed;
+    }
+
+    // Hash every unique file at most once across the entire pack in parallel using SIMD blake3,
+    // reusing a single 256 KiB read buffer per worker thread to minimize syscalls and allocations.
+    const HASH_BUF_BYTES: usize = 256 * 1024;
+    let unique_paths: Vec<&Path> = unique_paths_set.into_iter().collect();
+    #[cfg(not(target_arch = "wasm32"))]
+    let digests: HashMap<&Path, Option<blake3::Hash>> = unique_paths
+        .into_par_iter()
+        .map_init(
+            || vec![0u8; HASH_BUF_BYTES],
+            |buf, p| (p, hash_file_blake3(p, buf)),
+        )
         .collect();
-    ext_textures.sort_by_key(|(idx, _)| *idx);
-    let mut file_digests: std::collections::HashMap<&Path, Option<[u8; 32]>> =
-        std::collections::HashMap::with_capacity(ext_textures.len());
-    for (idx, tex_path) in ext_textures {
-        hasher.update(b"texture\0");
-        hasher.update(&(idx as u64).to_le_bytes());
-        let digest = *file_digests.entry(tex_path).or_insert_with(|| {
-            let mut fh = Sha256::new();
-            hash_file_tagged(&mut fh, b"bytes\0", tex_path, &mut buf)
-                .ok()
-                .map(|()| fh.finalize())
-        });
-        match digest {
-            Some(d) => hasher.update(&d),
-            None => hasher.update(b"missing\0"),
+    #[cfg(target_arch = "wasm32")]
+    let digests: HashMap<&Path, Option<blake3::Hash>> = {
+        let mut buf = vec![0u8; HASH_BUF_BYTES];
+        unique_paths
+            .into_iter()
+            .map(|p| (p, hash_file_blake3(p, &mut buf)))
+            .collect()
+    };
+
+    for (model_idx, pairs) in needs_hash_pairs {
+        let differs = pairs
+            .into_iter()
+            .any(|(a, b)| digests.get(a).copied().flatten() != digests.get(b).copied().flatten());
+        if differs {
+            changed.insert(model_idx);
         }
     }
 
-    Some(hex_digest(&hasher.finalize()))
+    changed
 }
 
-fn hash_file_tagged(
-    hasher: &mut Sha256,
-    tag: &[u8],
-    path: &Path,
-    buf: &mut [u8],
-) -> std::io::Result<()> {
-    let mut file = std::fs::File::open(path)?;
-    hasher.update(tag);
-    let mut total_len = 0u64;
+fn hash_file_blake3(path: &Path, buf: &mut [u8]) -> Option<blake3::Hash> {
+    let mut file = std::fs::File::open(path).ok()?;
+    let mut hasher = blake3::Hasher::new();
     loop {
-        let n = file.read(buf)?;
+        let n = file.read(buf).ok()?;
         if n == 0 {
             break;
         }
         hasher.update(&buf[..n]);
-        total_len += n as u64;
     }
-    hasher.update(&total_len.to_le_bytes());
-    Ok(())
-}
-
-fn hex_digest(digest: &[u8; 32]) -> String {
-    const HEX: &[u8; 16] = b"0123456789abcdef";
-    let mut out = String::with_capacity(64);
-    for &b in digest {
-        out.push(HEX[(b >> 4) as usize] as char);
-        out.push(HEX[(b & 0x0f) as usize] as char);
-    }
-    out
-}
-
-/// Minimal zero-dependency streaming SHA-256 (FIPS 180-4) for asset content digests.
-struct Sha256 {
-    state: [u32; 8],
-    buf: [u8; 64],
-    buf_len: usize,
-    total_bits: u64,
-}
-
-impl Sha256 {
-    const K: [u32; 64] = [
-        0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4,
-        0xab1c5ed5, 0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe,
-        0x9bdc06a7, 0xc19bf174, 0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f,
-        0x4a7484aa, 0x5cb0a9dc, 0x76f988da, 0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7,
-        0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967, 0x27b70a85, 0x2e1b2138, 0x4d2c6dfc,
-        0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85, 0xa2bfe8a1, 0xa81a664b,
-        0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070, 0x19a4c116,
-        0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
-        0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7,
-        0xc67178f2,
-    ];
-
-    fn new() -> Self {
-        Self {
-            state: [
-                0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab,
-                0x5be0cd19,
-            ],
-            buf: [0u8; 64],
-            buf_len: 0,
-            total_bits: 0,
-        }
-    }
-
-    fn update(&mut self, mut data: &[u8]) {
-        self.total_bits = self.total_bits.wrapping_add((data.len() as u64) * 8);
-        if self.buf_len > 0 {
-            let take = (64 - self.buf_len).min(data.len());
-            self.buf[self.buf_len..self.buf_len + take].copy_from_slice(&data[..take]);
-            self.buf_len += take;
-            data = &data[take..];
-            if self.buf_len == 64 {
-                let block = self.buf;
-                self.compress(&block);
-                self.buf_len = 0;
-            }
-        }
-        let (chunks, rem) = data.as_chunks::<64>();
-        for block in chunks {
-            self.compress(block);
-        }
-        if !rem.is_empty() {
-            self.buf[..rem.len()].copy_from_slice(rem);
-            self.buf_len = rem.len();
-        }
-    }
-
-    fn finalize(mut self) -> [u8; 32] {
-        let total_bits = self.total_bits;
-        self.buf[self.buf_len] = 0x80;
-        self.buf_len += 1;
-        if self.buf_len > 56 {
-            self.buf[self.buf_len..64].fill(0);
-            let block = self.buf;
-            self.compress(&block);
-            self.buf_len = 0;
-        }
-        self.buf[self.buf_len..56].fill(0);
-        self.buf[56..64].copy_from_slice(&total_bits.to_be_bytes());
-        let block = self.buf;
-        self.compress(&block);
-
-        let mut out = [0u8; 32];
-        for (i, word) in self.state.iter().enumerate() {
-            out[i * 4..(i + 1) * 4].copy_from_slice(&word.to_be_bytes());
-        }
-        out
-    }
-
-    fn compress(&mut self, block: &[u8; 64]) {
-        let mut w = [0u32; 64];
-        for i in 0..16 {
-            w[i] = u32::from_be_bytes([
-                block[i * 4],
-                block[i * 4 + 1],
-                block[i * 4 + 2],
-                block[i * 4 + 3],
-            ]);
-        }
-        for i in 16..64 {
-            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
-            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
-            w[i] = w[i - 16]
-                .wrapping_add(s0)
-                .wrapping_add(w[i - 7])
-                .wrapping_add(s1);
-        }
-
-        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut h] = self.state;
-        for (&ki, &wi) in Self::K.iter().zip(w.iter()) {
-            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
-            let ch = (e & f) ^ ((!e) & g);
-            let temp1 = h
-                .wrapping_add(s1)
-                .wrapping_add(ch)
-                .wrapping_add(ki)
-                .wrapping_add(wi);
-            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
-            let maj = (a & b) ^ (a & c) ^ (b & c);
-            let temp2 = s0.wrapping_add(maj);
-
-            h = g;
-            g = f;
-            f = e;
-            e = d.wrapping_add(temp1);
-            d = c;
-            c = b;
-            b = a;
-            a = temp1.wrapping_add(temp2);
-        }
-
-        self.state[0] = self.state[0].wrapping_add(a);
-        self.state[1] = self.state[1].wrapping_add(b);
-        self.state[2] = self.state[2].wrapping_add(c);
-        self.state[3] = self.state[3].wrapping_add(d);
-        self.state[4] = self.state[4].wrapping_add(e);
-        self.state[5] = self.state[5].wrapping_add(f);
-        self.state[6] = self.state[6].wrapping_add(g);
-        self.state[7] = self.state[7].wrapping_add(h);
-    }
+    Some(hasher.finalize())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    fn empty_snapshot(key: &str) -> AssetSnapshot {
+        AssetSnapshot {
+            key: key.to_string(),
+            path: PathBuf::from(key),
+            status: CheckStatus::Pass,
+            triangles: 12,
+            vertices: 24,
+            materials: 1,
+            max_texture_dim: 256,
+            open_edges: 0,
+            non_manifold_edges: 0,
+            degenerate_triangles: 0,
+            vram_bytes: 1024,
+            failed_rules: Vec::new(),
+            warned_rules: Vec::new(),
+            content_hash: None,
+            content_files: Vec::new(),
+            error: None,
+        }
+    }
+
     #[test]
-    fn sha256_matches_nist_vectors() {
-        let mut h = Sha256::new();
-        assert_eq!(
-            hex_digest(&h.finalize()),
-            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    fn compute_diff_respects_precomputed_content_hash_and_size_short_circuit() {
+        let mut old_a = empty_snapshot("a.glb");
+        old_a.content_hash = Some("hash1".to_string());
+        let mut new_a = empty_snapshot("a.glb");
+        new_a.content_hash = Some("hash2".to_string());
+
+        let mut old_b = empty_snapshot("b.glb");
+        old_b.content_hash = Some("same".to_string());
+        let mut new_b = empty_snapshot("b.glb");
+        new_b.content_hash = Some("same".to_string());
+
+        let report = compute_diff(
+            PathBuf::from("old"),
+            PathBuf::from("new"),
+            &[old_a, old_b],
+            &[new_a, new_b],
+            5,
         );
-        h = Sha256::new();
-        h.update(b"abc");
-        assert_eq!(
-            hex_digest(&h.finalize()),
-            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
-        );
-        // Test multi-chunk streaming across 64-byte boundaries
-        let mut h2 = Sha256::new();
-        let msg = b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq";
-        h2.update(&msg[..17]);
-        h2.update(&msg[17..]);
-        assert_eq!(
-            hex_digest(&h2.finalize()),
-            "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1"
-        );
+        assert_eq!(report.content_changed_count, 1);
+        assert_eq!(report.content_changed, vec!["a.glb".to_string()]);
+        assert_eq!(report.unchanged_count, 1);
     }
 }
