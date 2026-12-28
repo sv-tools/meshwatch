@@ -30,5 +30,5 @@ bytemuck = { version = "1.25", features = ["derive"] }
 png = "0.18"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
 objc2 = "0.6"
-objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSAttributedString", "NSData", "NSDictionary", "NSObject", "NSRange", "NSString", "NSURL"] }
-objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "NSApplication", "NSAttributedString", "NSImage", "NSMenu", "NSMenuItem", "NSParagraphStyle", "NSResponder", "NSText"] }
+objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSArray", "NSAttributedString", "NSData", "NSDictionary", "NSObject", "NSRange", "NSString", "NSURL"] }
+objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "NSApplication", "NSAttributedString", "NSEvent", "NSImage", "NSMenu", "NSMenuItem", "NSOpenPanel", "NSPanel", "NSParagraphStyle", "NSResponder", "NSSavePanel", "NSText", "NSWindow"] }

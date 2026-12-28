@@ -12,6 +12,14 @@ pub const DEFAULT_MCP_PORT: u16 = 7842;
 #[derive(Debug)]
 pub enum AppEvent {
     Mcp(McpRequest),
+    #[cfg(target_os = "macos")]
+    OpenFiles(Vec<PathBuf>),
+    #[cfg(target_os = "macos")]
+    ReloadActive,
+    #[cfg(target_os = "macos")]
+    CloseActiveTab,
+    #[cfg(target_os = "macos")]
+    ClearRecentFiles,
 }
 
 #[derive(Debug)]
