@@ -23,6 +23,7 @@ pub enum MenuExportKind {
 #[derive(Debug)]
 pub enum AppEvent {
     Mcp(McpRequest),
+    HotReloadTab(u64),
     #[cfg(target_os = "macos")]
     OpenFiles(Vec<PathBuf>),
     #[cfg(target_os = "macos")]
