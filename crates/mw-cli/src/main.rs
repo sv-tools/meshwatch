@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
     name = "meshwatch-cli",
     version,
     about = mw_core::about::DESCRIPTION,
-    after_help = "Author:     Sergey Vilgelm — Principal Software Engineer (Python, Go, Rust)\nRepository: https://github.com/sv-tools/meshwatch\nWebsite:    https://vilgelm.com"
+    after_help = "Author:     Sergey Vilgelm — Principal Software Engineer (Python, Go, Rust)\nRepository: https://github.com/sv-tools/meshwatch\nWebsite:    https://vilgelm.com\nSponsor:    https://github.com/sponsors/SVilgelm"
 )]
 struct Cli {
     #[command(subcommand)]
@@ -398,6 +398,7 @@ fn run_about(json: bool) -> ExitCode {
                 "website": about::WEBSITE_URL,
             },
             "repository": about::REPO_URL,
+            "sponsor": about::SPONSOR_URL,
         });
         match serde_json::to_string_pretty(&payload) {
             Ok(s) => println!("{s}"),
@@ -418,6 +419,7 @@ fn run_about(json: bool) -> ExitCode {
     println!("Links:");
     println!("  Repository: {}", about::REPO_URL);
     println!("  Website:    {}", about::WEBSITE_URL);
+    println!("  Sponsor:    {}", about::SPONSOR_URL);
     println!("  License:    {}", about::LICENSE);
 
     ExitCode::SUCCESS

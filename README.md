@@ -10,6 +10,19 @@ Fast, local-first, zero-telemetry `.glb` / `.gltf` asset inspector and validator
 - `presets/default_game_asset.toml` — Default validation preset (meters scale, Y-up, +Z front, `<= 12,000` tris, watertight manifold, single material, `<= 2048x2048` PBR maps).
 - `assets/` — Lightweight `.glb` fixtures for automated tests and quick dogfooding.
 
+## Install
+
+### Homebrew (macOS arm64 & Linux)
+
+```bash
+brew install sv-tools/apps/meshwatch
+```
+
+- **macOS (Apple Silicon)**: installs both `meshwatch` (native Metal GUI) and `meshwatch-cli` (headless validator + MCP stdio bridge).
+- **Linux (`x86_64` & `arm64`)**: installs `meshwatch-cli`.
+
+Prebuilt tarballs, SHA-256 checksums, keyless Cosign bundles, and SLSA build provenance attestations are also published on [GitHub Releases](https://github.com/sv-tools/meshwatch/releases).
+
 ## Quick Start
 
 ### Headless CLI Validator (`mw-cli`)
