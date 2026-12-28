@@ -1,6 +1,6 @@
 # meshwatch
 
-Fast, local-first, zero-telemetry `.glb` / `.gltf` asset inspector and validator built in Rust with native `wgpu` (Metal on macOS, WebGPU + WebGL2 in browser) and `egui`.
+Fast, local-first, zero-telemetry `.glb` / `.gltf` asset inspector and validator built in Rust with native `wgpu` (Metal on macOS, DirectX 12 / Vulkan on Windows, WebGPU + WebGL2 in browser) and `egui`.
 
 **Live Browser Demo (WebAssembly):** https://meshwatch.vilgelm.com (runs 100% locally in your browser — drag and drop any `.glb` with zero uploads).
 
@@ -8,7 +8,7 @@ Fast, local-first, zero-telemetry `.glb` / `.gltf` asset inspector and validator
 
 - `crates/mw-core` — Shared `.glb`/`.gltf` loader, world-space geometry & bounding-box computation, spatially welded manifold/open-edge analyzer, and TOML/JSON rule validator.
 - `crates/mw-cli` (`meshwatch-cli`) — Headless CLI validator & asset spec inspector for terminal workflows and CI.
-- `crates/mw-app` (`meshwatch`) — Native macOS `wgpu` + `winit` + `egui` viewer with drag-and-drop loading, orbit camera, wireframe & open-edge overlays, and PBR channel views.
+- `crates/mw-app` (`meshwatch`) — Native macOS & Windows `wgpu` + `winit` + `egui` viewer with drag-and-drop loading, native Open/Save dialogs, orbit camera, wireframe & open-edge overlays, and PBR channel views.
 - `crates/mw-web` — WebAssembly (`wasm32-unknown-unknown`) browser inspector with WebGPU + automatic WebGL2 fallback, auto-deployed via GitHub Pages to [meshwatch.vilgelm.com](https://meshwatch.vilgelm.com).
 - `presets/default_game_asset.toml` — Default validation preset (meters scale, Y-up, +Z front, `<= 12,000` tris, watertight manifold, single material, `<= 2048x2048` PBR maps).
 - `assets/` — Lightweight `.glb` fixtures for automated tests and quick dogfooding.
@@ -24,7 +24,11 @@ brew install sv-tools/apps/meshwatch
 - **macOS (Apple Silicon)**: installs both `meshwatch` (native Metal GUI) and `meshwatch-cli` (headless validator + MCP stdio bridge).
 - **Linux (`x86_64` & `arm64`)**: installs `meshwatch-cli`.
 
-Prebuilt tarballs, SHA-256 checksums, keyless Cosign bundles, and SLSA build provenance attestations are also published on [GitHub Releases](https://github.com/sv-tools/meshwatch/releases).
+### Windows (`x86_64`)
+
+Download the portable `meshwatch-<version>-x86_64-pc-windows-msvc.zip` archive from [GitHub Releases](https://github.com/sv-tools/meshwatch/releases) (contains both `meshwatch.exe` and `meshwatch-cli.exe`, verified with SHA-256 checksums, keyless Cosign bundles, and SLSA provenance).
+
+Prebuilt macOS `.app.zip`, Linux tarballs, Windows portable `.zip`, SHA-256 checksums, keyless Cosign bundles, and SLSA build provenance attestations are all published on [GitHub Releases](https://github.com/sv-tools/meshwatch/releases).
 
 ## Quick Start
 
