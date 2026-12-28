@@ -1,0 +1,50 @@
+name: CLA Check
+
+on:
+  pull_request:
+    types: [opened, edited, reopened, synchronize]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  cla:
+    name: Verify CLA Acceptance
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check CLA checkbox in PR description
+        env:
+          PR_AUTHOR: ${{ github.event.pull_request.user.login }}
+          PR_BODY: ${{ github.event.pull_request.body }}
+        run: |
+          python3 - <<'PY'
+          import os
+          import re
+          import sys
+
+          author = os.environ.get("PR_AUTHOR", "").strip()
+          body = os.environ.get("PR_BODY", "")
+
+          # Exempt repository owner/licensor and automated dependency bots
+          exempt = {"SVilgelm", "dependabot[bot]", "renovate[bot]"}
+          if author in exempt:
+              print(f"Skipping CLA check for exempt author: {author}")
+              sys.exit(0)
+
+          pattern = re.compile(
+              r"^\s*-\s*\[[xX]\]\s+.*Contributor License Agreement.*CONTRIBUTING\.md",
+              re.MULTILINE | re.IGNORECASE,
+          )
+          if pattern.search(body):
+              print(f"CLA acceptance verified in PR description for @{author}.")
+              sys.exit(0)
+
+          print("::error::CLA acceptance checkbox is not checked in the pull request description.")
+          print("Please read CONTRIBUTING.md and check the Contributor License Agreement box in your PR description:")
+          print("  - [x] I have read and agree to the Contributor License Agreement in [CONTRIBUTING.md](https://github.com/sv-tools/meshwatch/blob/main/CONTRIBUTING.md), granting Sergey Vilgelm full rights to use, modify, sublicense, and relicense this contribution (including under commercial licenses).")
+          sys.exit(1)
+          PY
