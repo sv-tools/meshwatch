@@ -2,7 +2,9 @@ pub mod about;
 pub mod animation;
 pub mod asset;
 pub mod config;
+pub mod diff;
 pub mod export;
+pub mod fix_plan;
 pub mod ktx2;
 pub mod loader;
 pub mod preset;
@@ -22,10 +24,15 @@ pub use config::{
     PROJECT_CONFIG_FILENAME, ProjectConfig, ProjectConfigCache, ResolvedPreset,
     find_project_config, glob_match, resolve_preset_for_asset, resolve_search_roots,
 };
+pub use diff::{
+    AssetSnapshot, DiffReport, MetricDelta, ModelDiff, PackTotals, RuleChange, compute_diff,
+    diff_paths,
+};
 pub use export::{
     ExportError, ExportFormat, encode_glb_bytes, export_asset, export_glb, export_obj, export_ply,
     export_stl,
 };
+pub use fix_plan::{FixAction, build_fix_plan};
 pub use loader::{
     LoadError, LoadOptions, attach_external_texture, infer_texture_usage_from_path, load_asset,
     load_asset_from_bytes, load_asset_metadata, load_asset_with_options,
@@ -35,4 +42,6 @@ pub use preset::{
     TopologyRules, ValidationPreset,
 };
 pub use topology::{FxBuildHasher, FxHasher, analyze_topology};
-pub use validator::{CheckResult, CheckStatus, ValidationReport, validate_asset};
+pub use validator::{
+    CheckResult, CheckStatus, ValidationReport, embedded_uncompressed_texture_vram, validate_asset,
+};

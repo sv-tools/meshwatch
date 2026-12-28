@@ -1,4 +1,4 @@
-use crate::asset::{LoadedAsset, TopologyStats};
+use crate::asset::{LoadedAsset, TexturePixelFormat, TextureUsage, TopologyStats, format_bytes};
 use crate::preset::{RuleSeverity, ValidationPreset};
 use crate::topology::analyze_topology;
 use serde::{Deserialize, Serialize};
@@ -68,8 +68,14 @@ pub fn validate_asset(asset: &LoadedAsset, preset: &ValidationPreset) -> Validat
     checks.push(check_materials(asset, preset));
     checks.push(check_texture_resolution(asset, preset));
     checks.push(check_pbr_maps(asset, preset));
+    if !asset.missing_textures.is_empty() {
+        checks.push(check_missing_textures(asset, preset));
+    }
     if !asset.ambiguous_textures.is_empty() {
         checks.push(check_ambiguous_textures(asset));
+    }
+    if let Some(check) = check_embedded_uncompressed_textures(asset, preset) {
+        checks.push(check);
     }
     checks.push(check_orientation_and_scale(asset, preset));
 
@@ -366,20 +372,7 @@ fn check_pbr_maps(asset: &LoadedAsset, preset: &ValidationPreset) -> CheckResult
         missing.push("Metallic-Roughness");
     }
 
-    let (status, summary) = if !asset.missing_textures.is_empty() {
-        let status = if preset.textures.fail_on_missing_maps {
-            CheckStatus::Fail
-        } else {
-            CheckStatus::Warn
-        };
-        (
-            status,
-            format!(
-                "{} unresolved external texture URI(s)",
-                asset.missing_textures.len()
-            ),
-        )
-    } else if missing.is_empty() {
+    let (status, summary) = if missing.is_empty() {
         (
             CheckStatus::Pass,
             "All required PBR maps present".to_string(),
@@ -393,18 +386,12 @@ fn check_pbr_maps(asset: &LoadedAsset, preset: &ValidationPreset) -> CheckResult
         (status, format!("Missing PBR maps: {}", missing.join(", ")))
     };
 
-    let mut detail = format!(
+    let detail = format!(
         "Base Color: {}, Normal: {}, Metallic-Roughness: {}",
         if has_base_color { "yes" } else { "no" },
         if has_normal { "yes" } else { "no" },
         if has_mr { "yes" } else { "no" }
     );
-    if !asset.missing_textures.is_empty() {
-        detail.push_str(&format!(
-            "; unresolved: {}",
-            asset.missing_textures.join(", ")
-        ));
-    }
 
     CheckResult {
         id: "textures.pbr_maps".to_string(),
@@ -413,6 +400,101 @@ fn check_pbr_maps(asset: &LoadedAsset, preset: &ValidationPreset) -> CheckResult
         summary,
         detail: Some(detail),
     }
+}
+
+fn check_missing_textures(asset: &LoadedAsset, preset: &ValidationPreset) -> CheckResult {
+    let status = if preset.textures.fail_on_missing_maps {
+        CheckStatus::Fail
+    } else {
+        CheckStatus::Warn
+    };
+    CheckResult {
+        id: "textures.missing".to_string(),
+        label: "Missing Texture Files".to_string(),
+        status,
+        summary: format!(
+            "{} unresolved external texture URI(s)",
+            asset.missing_textures.len()
+        ),
+        detail: Some(asset.missing_textures.join(", ")),
+    }
+}
+
+/// Computes `(count, rgba8_vram_bytes, bc7_bc5_vram_bytes)` across all embedded uncompressed
+/// (PNG/JPG RGBA8) textures in `asset`, including 1.33x mipmap chain overhead.
+pub fn embedded_uncompressed_texture_vram(asset: &LoadedAsset) -> (usize, u64, u64) {
+    let mut count = 0usize;
+    let mut rgba_bytes = 0u64;
+    let mut bc_bytes = 0u64;
+    for tex in &asset.textures {
+        if !tex.is_external && tex.format == TexturePixelFormat::Rgba8 {
+            count += 1;
+            let base_rgba = (tex.width as u64) * (tex.height as u64) * 4;
+            rgba_bytes += base_rgba + base_rgba / 3;
+            // BC7 (color/ORM/emissive) and BC5 (normal) are both 16 bytes per 4x4 block (1 B/px)
+            let bw = (tex.width as u64).div_ceil(4).max(1);
+            let bh = (tex.height as u64).div_ceil(4).max(1);
+            let base_bc = bw * bh * 16;
+            bc_bytes += base_bc + base_bc / 3;
+        }
+    }
+    (count, rgba_bytes, bc_bytes)
+}
+
+fn check_embedded_uncompressed_textures(
+    asset: &LoadedAsset,
+    preset: &ValidationPreset,
+) -> Option<CheckResult> {
+    let limit_mb = preset.textures.warn_embedded_uncompressed_mb;
+    if limit_mb <= 0.0 {
+        return None;
+    }
+    let threshold_bytes = (limit_mb as f64 * 1024.0 * 1024.0).round() as u64;
+    let (count, rgba_bytes, bc_bytes) = embedded_uncompressed_texture_vram(asset);
+    if count == 0 || rgba_bytes <= threshold_bytes {
+        return None;
+    }
+    let savings = rgba_bytes.saturating_sub(bc_bytes);
+    let per_tex: Vec<String> = asset
+        .textures
+        .iter()
+        .filter(|t| !t.is_external && t.format == TexturePixelFormat::Rgba8)
+        .map(|t| {
+            let base_rgba = (t.width as u64) * (t.height as u64) * 4;
+            let r_vram = base_rgba + base_rgba / 3;
+            let bw = (t.width as u64).div_ceil(4).max(1);
+            let bh = (t.height as u64).div_ceil(4).max(1);
+            let base_bc = bw * bh * 16;
+            let b_vram = base_bc + base_bc / 3;
+            let target_fmt = if t.usages.contains(&TextureUsage::Normal) {
+                "BC5"
+            } else {
+                "BC7"
+            };
+            format!(
+                "#{} {} ({}x{}): {} -> {} ({target_fmt})",
+                t.index,
+                t.name.as_deref().unwrap_or("unnamed"),
+                t.width,
+                t.height,
+                format_bytes(r_vram),
+                format_bytes(b_vram)
+            )
+        })
+        .collect();
+
+    Some(CheckResult {
+        id: "textures.embedded_uncompressed".to_string(),
+        label: "Embedded Textures".to_string(),
+        status: CheckStatus::Warn,
+        summary: format!(
+            "{count} embedded uncompressed texture(s) use {} VRAM ({} as BC7/BC5, saving {})",
+            format_bytes(rgba_bytes),
+            format_bytes(bc_bytes),
+            format_bytes(savings)
+        ),
+        detail: Some(per_tex.join("; ")),
+    })
 }
 
 fn check_ambiguous_textures(asset: &LoadedAsset) -> CheckResult {

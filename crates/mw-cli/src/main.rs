@@ -1,7 +1,8 @@
 use clap::{Parser, Subcommand};
 use mw_core::{
-    CheckStatus, LoadOptions, LoadedAsset, ProjectConfig, ProjectConfigCache, ResolvedPreset,
-    ValidationPreset, ValidationReport, export_asset, format_bytes, load_asset_with_options,
+    CheckStatus, DiffReport, LoadOptions, LoadedAsset, ProjectConfig, ProjectConfigCache,
+    ResolvedPreset, ValidationPreset, ValidationReport, build_fix_plan, diff_paths,
+    embedded_uncompressed_texture_vram, export_asset, format_bytes, load_asset_with_options,
     resolve_preset_for_asset, validate_asset,
 };
 use rayon::prelude::*;
@@ -73,6 +74,10 @@ enum Command {
         #[arg(long)]
         prefer_ktx2: bool,
 
+        /// Warn when embedded uncompressed PNG/JPG texture VRAM exceeds this threshold in MiB (0 disables)
+        #[arg(long)]
+        warn_embedded_mb: Option<f32>,
+
         /// Allow open boundary edges without failing or warning
         #[arg(long)]
         allow_open_edges: bool,
@@ -93,11 +98,56 @@ enum Command {
         #[arg(long)]
         summary: bool,
 
+        /// Include concrete remediation actions (Blender/KTX2 hints) for failing or warning checks
+        #[arg(long)]
+        fix_plan: bool,
+
         /// Maximum worst offenders listed per rule in --summary output (and JSON summary)
         #[arg(long, default_value_t = 5)]
         top: usize,
 
         /// Emit machine-readable JSON output (unified schema for single or batch checks)
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// Compare two .glb/.gltf files or asset pack directories (triangles, VRAM, new/fixed failures)
+    Diff {
+        /// Baseline (old) .glb/.gltf file or pack directory
+        old: PathBuf,
+
+        /// Updated (new) .glb/.gltf file or pack directory
+        new: PathBuf,
+
+        /// Optional validation preset or project config file (.toml with optional [[overrides]], or .json)
+        #[arg(long, visible_alias = "config")]
+        preset: Option<PathBuf>,
+
+        /// Extra root directory searched for external texture URIs (repeatable)
+        #[arg(long = "texture-root")]
+        texture_roots: Vec<PathBuf>,
+
+        /// Prefer a sibling .ktx2 texture when glTF references .png/.jpg
+        #[arg(long)]
+        prefer_ktx2: bool,
+
+        /// Recursively scan directories (enabled by default for directory diffs)
+        #[arg(short = 'r', long)]
+        recursive: bool,
+
+        /// Print concise summary (totals, new/fixed failures, and top metric deltas)
+        #[arg(long)]
+        summary: bool,
+
+        /// Maximum largest triangle/VRAM deltas listed (default 5)
+        #[arg(long, default_value_t = 5)]
+        top: usize,
+
+        /// Exit with code 1 if any new validation failures were introduced
+        #[arg(long)]
+        fail_on_regression: bool,
+
+        /// Emit machine-readable JSON output
         #[arg(long)]
         json: bool,
     },
@@ -124,7 +174,7 @@ enum Command {
         json: bool,
     },
 
-    /// Bridge MCP JSON-RPC over stdio to a running meshwatch GUI MCP server
+    /// Bridge MCP JSON-RPC over stdio to a running meshwatch MCP server (GUI or headless)
     Mcp {
         /// Host of the running meshwatch MCP server
         #[arg(long, default_value = "127.0.0.1")]
@@ -133,6 +183,10 @@ enum Command {
         /// Port of the running meshwatch MCP server (defaults to MESHWATCH_MCP_PORT or 7842)
         #[arg(long)]
         port: Option<u16>,
+
+        /// Auto-launch meshwatch in headless offscreen GPU mode (no GUI window) when starting on demand
+        #[arg(long)]
+        headless: bool,
     },
 
     /// Convert/repack a .glb/.gltf asset to .glb (self-contained), .obj, .stl, or .ply
@@ -180,11 +234,13 @@ fn main() -> ExitCode {
             max_texture_res,
             texture_roots,
             prefer_ktx2,
+            warn_embedded_mb,
             allow_open_edges,
             max_non_manifold_edges,
             max_degenerate_triangles,
             strict,
             summary,
+            fix_plan,
             top,
             json,
         } => {
@@ -196,6 +252,7 @@ fn main() -> ExitCode {
                 max_materials,
                 max_texture_res,
                 prefer_ktx2,
+                warn_embedded_mb,
                 allow_open_edges,
                 max_non_manifold_edges,
                 max_degenerate_triangles,
@@ -208,10 +265,33 @@ fn main() -> ExitCode {
                 &texture_roots,
                 strict,
                 summary,
+                fix_plan,
                 top,
                 json,
             )
         }
+        Command::Diff {
+            old,
+            new,
+            preset,
+            texture_roots,
+            prefer_ktx2,
+            recursive: _,
+            summary,
+            top,
+            fail_on_regression,
+            json,
+        } => run_diff(
+            &old,
+            &new,
+            preset,
+            &texture_roots,
+            prefer_ktx2,
+            summary,
+            top,
+            fail_on_regression,
+            json,
+        ),
         Command::Inspect {
             path,
             preset,
@@ -219,7 +299,11 @@ fn main() -> ExitCode {
             prefer_ktx2,
             json,
         } => run_inspect(path, preset, &texture_roots, prefer_ktx2, json),
-        Command::Mcp { host, port } => {
+        Command::Mcp {
+            host,
+            port,
+            headless,
+        } => {
             let resolved_port = port
                 .or_else(|| {
                     std::env::var("MESHWATCH_MCP_PORT")
@@ -227,7 +311,11 @@ fn main() -> ExitCode {
                         .and_then(|s| s.parse::<u16>().ok())
                 })
                 .unwrap_or(7842);
-            run_mcp_stdio_bridge(&host, resolved_port)
+            let use_headless = headless
+                || std::env::var("MESHWATCH_HEADLESS")
+                    .ok()
+                    .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
+            run_mcp_stdio_bridge(&host, resolved_port, use_headless)
         }
         Command::Convert {
             input,
@@ -249,6 +337,7 @@ struct CliRuleOverrides {
     max_materials: Option<usize>,
     max_texture_res: Option<u32>,
     prefer_ktx2: bool,
+    warn_embedded_mb: Option<f32>,
     allow_open_edges: bool,
     max_non_manifold_edges: Option<usize>,
     max_degenerate_triangles: Option<usize>,
@@ -285,6 +374,9 @@ impl CliRuleOverrides {
         }
         if self.prefer_ktx2 {
             preset.textures.prefer_ktx2 = true;
+        }
+        if let Some(mb) = self.warn_embedded_mb {
+            preset.textures.warn_embedded_uncompressed_mb = mb.max(0.0);
         }
         if self.allow_open_edges {
             preset.topology.require_watertight = false;
@@ -355,6 +447,7 @@ fn run_check(
     cli_texture_roots: &[PathBuf],
     strict: bool,
     summary_mode: bool,
+    fix_plan: bool,
     top: usize,
     json: bool,
 ) -> ExitCode {
@@ -377,6 +470,7 @@ fn run_check(
             overrides,
             cli_texture_roots,
             strict,
+            fix_plan,
             top,
             json,
         );
@@ -402,17 +496,20 @@ fn run_check(
         cli_texture_roots,
         strict,
         summary_mode,
+        fix_plan,
         top,
         json,
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_check_single(
     path: &Path,
     explicit_config: Option<&ProjectConfig>,
     overrides: CliRuleOverrides,
     cli_texture_roots: &[PathBuf],
     strict: bool,
+    show_fix_plan: bool,
     top: usize,
     json: bool,
 ) -> ExitCode {
@@ -436,6 +533,11 @@ fn run_check_single(
     };
 
     let report = validate_asset(&asset, &resolved.preset);
+    let fixes = if show_fix_plan || json {
+        build_fix_plan(&asset, &report, &resolved.preset)
+    } else {
+        Vec::new()
+    };
 
     if json {
         let mut entry = serde_json::json!({
@@ -449,6 +551,9 @@ fn run_check_single(
             "ambiguous_textures": asset.ambiguous_textures,
             "report": report,
         });
+        if show_fix_plan || !fixes.is_empty() {
+            entry["fix_plan"] = serde_json::json!(fixes);
+        }
         if let Some(src) = &resolved.source_path {
             entry["preset_source"] = serde_json::json!(src);
         }
@@ -517,6 +622,23 @@ fn run_check_single(
             println!("  {badge} {:<20} {}", check.label, check.summary);
             if let Some(detail) = &check.detail {
                 println!("         {detail}");
+            }
+        }
+
+        if show_fix_plan && !fixes.is_empty() {
+            println!("\nFix Plan:");
+            for fix in &fixes {
+                let badge = format_badge(fix.severity, use_color);
+                println!("  {badge} {} — {}", fix.rule, fix.title);
+                if !fix.detail.is_empty() {
+                    println!("         {}", fix.detail);
+                }
+                if let Some(cmd) = &fix.command_hint {
+                    println!("         cmd: {cmd}");
+                }
+                if let Some(dcc) = &fix.dcc_hint {
+                    println!("         tip: {dcc}");
+                }
             }
         }
 
@@ -747,8 +869,37 @@ fn extract_rule_value_and_limit(
             Some(m.max_texture_width.max(m.max_texture_height) as u64),
             Some(preset.textures.max_resolution as u64),
         ),
-        "textures.pbr_maps" => (Some(asset.missing_textures.len().max(1) as u64), Some(0)),
+        "textures.pbr_maps" => {
+            let mut missing_slots = 0u64;
+            let has_bc = asset
+                .materials
+                .iter()
+                .any(|m| m.base_color_texture.is_some());
+            let has_nrm = asset.materials.iter().any(|m| m.normal_texture.is_some());
+            let has_mr = asset
+                .materials
+                .iter()
+                .any(|m| m.metallic_roughness_texture.is_some());
+            if preset.textures.require_base_color && !has_bc {
+                missing_slots += 1;
+            }
+            if preset.textures.require_normal && !has_nrm {
+                missing_slots += 1;
+            }
+            if preset.textures.require_metallic_roughness && !has_mr {
+                missing_slots += 1;
+            }
+            (Some(missing_slots.max(1)), Some(0))
+        }
+        "textures.missing" => (Some(asset.missing_textures.len() as u64), Some(0)),
         "textures.ambiguous" => (Some(asset.ambiguous_textures.len() as u64), Some(0)),
+        "textures.embedded_uncompressed" => {
+            let (_, rgba_bytes, _) = embedded_uncompressed_texture_vram(asset);
+            let limit_bytes =
+                (preset.textures.warn_embedded_uncompressed_mb as f64 * 1024.0 * 1024.0).round()
+                    as u64;
+            (Some(rgba_bytes), Some(limit_bytes))
+        }
         _ => (None, None),
     }
 }
@@ -761,12 +912,28 @@ struct PeakRecord {
 }
 
 impl PeakRecord {
+    fn display_owner(&self) -> &str {
+        if self.value == 0 {
+            "none"
+        } else {
+            self.asset.as_str()
+        }
+    }
+
     fn to_json(&self) -> serde_json::Value {
-        serde_json::json!({
-            "value": self.value,
-            "asset": self.asset,
-            "path": self.path,
-        })
+        if self.value == 0 {
+            serde_json::json!({
+                "value": 0,
+                "asset": serde_json::Value::Null,
+                "path": serde_json::Value::Null,
+            })
+        } else {
+            serde_json::json!({
+                "value": self.value,
+                "asset": self.asset,
+                "path": self.path,
+            })
+        }
     }
 }
 
@@ -965,7 +1132,9 @@ fn print_batch_summary(
         for group in &summary.by_rule {
             let badge = format_badge(group.status, use_color);
             let noun = if group.count == 1 { "model" } else { "models" };
+            let is_bytes_rule = group.rule == "textures.embedded_uncompressed";
             let limit_suffix = match group.common_limit {
+                Some(lim) if lim > 0 && is_bytes_rule => format!(" (limit {})", format_bytes(lim)),
                 Some(lim) if lim > 0 => format!(" (limit {lim})"),
                 _ => String::new(),
             };
@@ -976,9 +1145,17 @@ fn print_batch_summary(
             for off in &group.worst {
                 let val_str = off
                     .value
-                    .map(|v| format!("{v:>8}"))
+                    .map(|v| {
+                        if is_bytes_rule {
+                            format!("{:>10}", format_bytes(v))
+                        } else {
+                            format!("{v:>8}")
+                        }
+                    })
                     .unwrap_or_else(|| "       -".to_string());
-                let extra = if group.common_limit.is_none() {
+                let extra = if is_bytes_rule {
+                    format!("  ({})", off.summary)
+                } else if group.common_limit.is_none() {
                     if let Some(lim) = off.limit {
                         format!("  (limit {lim})")
                     } else {
@@ -999,35 +1176,64 @@ fn print_batch_summary(
     if p.triangles.is_some() {
         println!("\nPeak Metrics (across {total} asset(s)):");
         if let Some(r) = &p.triangles {
-            println!("  {:<22} {:>10}  {}", "Triangles:", r.value, r.asset);
+            println!(
+                "  {:<22} {:>10}  {}",
+                "Triangles:",
+                r.value,
+                r.display_owner()
+            );
         }
         if let Some(r) = &p.vertices {
-            println!("  {:<22} {:>10}  {}", "Vertices:", r.value, r.asset);
+            println!(
+                "  {:<22} {:>10}  {}",
+                "Vertices:",
+                r.value,
+                r.display_owner()
+            );
         }
         if let Some(r) = &p.materials {
-            println!("  {:<22} {:>10}  {}", "Materials:", r.value, r.asset);
+            println!(
+                "  {:<22} {:>10}  {}",
+                "Materials:",
+                r.value,
+                r.display_owner()
+            );
         }
         if let Some(r) = &p.max_texture_dim {
             let dim = if r.value == 0 {
-                "none".to_string()
+                "0 px".to_string()
             } else {
                 format!("{} px", r.value)
             };
-            println!("  {:<22} {:>10}  {}", "Max Texture Dim:", dim, r.asset);
+            println!(
+                "  {:<22} {:>10}  {}",
+                "Max Texture Dim:",
+                dim,
+                r.display_owner()
+            );
         }
         if let Some(r) = &p.open_edges {
-            println!("  {:<22} {:>10}  {}", "Open Edges:", r.value, r.asset);
+            println!(
+                "  {:<22} {:>10}  {}",
+                "Open Edges:",
+                r.value,
+                r.display_owner()
+            );
         }
         if let Some(r) = &p.non_manifold_edges {
             println!(
                 "  {:<22} {:>10}  {}",
-                "Non-Manifold Edges:", r.value, r.asset
+                "Non-Manifold Edges:",
+                r.value,
+                r.display_owner()
             );
         }
         if let Some(r) = &p.degenerate_triangles {
             println!(
                 "  {:<22} {:>10}  {}",
-                "Degenerate Triangles:", r.value, r.asset
+                "Degenerate Triangles:",
+                r.value,
+                r.display_owner()
             );
         }
         if let Some(r) = &p.vram_bytes {
@@ -1035,7 +1241,7 @@ fn print_batch_summary(
                 "  {:<22} {:>10}  {}",
                 "Est. VRAM:",
                 format_bytes(r.value),
-                r.asset
+                r.display_owner()
             );
         }
     }
@@ -1049,6 +1255,7 @@ fn run_check_batch(
     cli_texture_roots: &[PathBuf],
     strict: bool,
     summary_mode: bool,
+    show_fix_plan: bool,
     top: usize,
     json: bool,
 ) -> ExitCode {
@@ -1127,6 +1334,12 @@ fn run_check_batch(
                         "ambiguous_textures": asset.ambiguous_textures,
                         "report": report,
                     });
+                    if show_fix_plan {
+                        let fixes = build_fix_plan(&asset, &report, &resolved.preset);
+                        if !fixes.is_empty() {
+                            json_entry["fix_plan"] = serde_json::json!(fixes);
+                        }
+                    }
                     if let Some(src) = &resolved.source_path {
                         json_entry["preset_source"] = serde_json::json!(src);
                     }
@@ -1596,7 +1809,209 @@ fn format_badge(status: CheckStatus, color: bool) -> String {
     }
 }
 
-fn run_mcp_stdio_bridge(host: &str, port: u16) -> ExitCode {
+#[allow(clippy::too_many_arguments)]
+fn run_diff(
+    old: &Path,
+    new: &Path,
+    preset_path: Option<PathBuf>,
+    cli_texture_roots: &[PathBuf],
+    prefer_ktx2: bool,
+    summary_only: bool,
+    top: usize,
+    fail_on_regression: bool,
+    json: bool,
+) -> ExitCode {
+    let explicit_config = match preset_path {
+        Some(p) => match ProjectConfig::from_file(&p) {
+            Ok(cfg) => Some(cfg),
+            Err(err) => {
+                eprintln!("error: failed to load preset {}: {err}", p.display());
+                return ExitCode::from(2);
+            }
+        },
+        None => None,
+    };
+
+    let report = match diff_paths(
+        old,
+        new,
+        explicit_config.as_ref(),
+        cli_texture_roots,
+        prefer_ktx2,
+        top,
+    ) {
+        Ok(r) => r,
+        Err(err) => {
+            eprintln!("error: {err}");
+            return ExitCode::from(2);
+        }
+    };
+
+    if json {
+        match serde_json::to_string_pretty(&report) {
+            Ok(s) => println!("{s}"),
+            Err(err) => {
+                eprintln!("error: failed to serialize diff JSON: {err}");
+                return ExitCode::from(2);
+            }
+        }
+    } else {
+        print_diff_report(&report, summary_only, use_ansi_color());
+    }
+
+    if fail_on_regression && report.has_regressions() {
+        ExitCode::from(1)
+    } else {
+        ExitCode::SUCCESS
+    }
+}
+
+fn format_signed_count(delta: i64) -> String {
+    if delta > 0 {
+        format!("+{delta}")
+    } else {
+        format!("{delta}")
+    }
+}
+
+fn format_signed_bytes(delta: i64) -> String {
+    if delta == 0 {
+        "0 B".to_string()
+    } else if delta > 0 {
+        format!("+{}", format_bytes(delta as u64))
+    } else {
+        format!("-{}", format_bytes(delta.unsigned_abs()))
+    }
+}
+
+fn print_diff_report(report: &DiffReport, summary_only: bool, use_color: bool) {
+    let o = &report.old_totals;
+    let n = &report.new_totals;
+    let tri_delta = (n.triangles as i64) - (o.triangles as i64);
+    let vert_delta = (n.vertices as i64) - (o.vertices as i64);
+    let vram_delta = (n.vram_bytes as i64) - (o.vram_bytes as i64);
+
+    println!(
+        "meshwatch diff: {} -> {}",
+        report.old_root.display(),
+        report.new_root.display()
+    );
+    println!(
+        "Models:    {} -> {} ({} added, {} removed, {} modified, {} unchanged)",
+        o.assets,
+        n.assets,
+        report.added_count,
+        report.removed_count,
+        report.changed_count,
+        report.unchanged_count
+    );
+    println!(
+        "Status:    pass {} -> {} | warn {} -> {} | fail {} -> {}",
+        o.passed, n.passed, o.warned, n.warned, o.failed, n.failed
+    );
+    println!(
+        "Triangles: {} -> {} ({})",
+        o.triangles,
+        n.triangles,
+        format_signed_count(tri_delta)
+    );
+    println!(
+        "Vertices:  {} -> {} ({})",
+        o.vertices,
+        n.vertices,
+        format_signed_count(vert_delta)
+    );
+    println!(
+        "Est. VRAM: {} -> {} ({})",
+        format_bytes(o.vram_bytes),
+        format_bytes(n.vram_bytes),
+        format_signed_bytes(vram_delta)
+    );
+
+    if !report.new_failures.is_empty() {
+        let badge = format_badge(CheckStatus::Fail, use_color);
+        println!("\nNew Failures ({}):", report.new_failures.len());
+        for ch in &report.new_failures {
+            println!("  {badge} {}  {} ({})", ch.rule, ch.asset, ch.kind);
+        }
+    }
+    if !report.fixed_failures.is_empty() {
+        let badge = format_badge(CheckStatus::Pass, use_color);
+        println!("\nFixed Failures ({}):", report.fixed_failures.len());
+        for ch in &report.fixed_failures {
+            println!("  {badge} {}  {} ({})", ch.rule, ch.asset, ch.kind);
+        }
+    }
+    if !report.new_warnings.is_empty() {
+        let badge = format_badge(CheckStatus::Warn, use_color);
+        println!("\nNew Warnings ({}):", report.new_warnings.len());
+        for ch in &report.new_warnings {
+            println!("  {badge} {}  {} ({})", ch.rule, ch.asset, ch.kind);
+        }
+    }
+    if !report.fixed_warnings.is_empty() {
+        let badge = format_badge(CheckStatus::Pass, use_color);
+        println!("\nFixed Warnings ({}):", report.fixed_warnings.len());
+        for ch in &report.fixed_warnings {
+            println!("  {badge} {}  {} ({})", ch.rule, ch.asset, ch.kind);
+        }
+    }
+
+    if !report.top_triangle_deltas.is_empty() {
+        println!("\nLargest Triangle Deltas:");
+        for d in &report.top_triangle_deltas {
+            println!(
+                "  {:>10}  {} ({} -> {})",
+                format_signed_count(d.delta),
+                d.asset,
+                d.old_value,
+                d.new_value
+            );
+        }
+    }
+    if !report.top_vram_deltas.is_empty() {
+        println!("\nLargest VRAM Deltas:");
+        for d in &report.top_vram_deltas {
+            println!(
+                "  {:>12}  {} ({} -> {})",
+                format_signed_bytes(d.delta),
+                d.asset,
+                format_bytes(d.old_value),
+                format_bytes(d.new_value)
+            );
+        }
+    }
+
+    if !summary_only {
+        let changed: Vec<_> = report
+            .models
+            .iter()
+            .filter(|m| m.change != "unchanged")
+            .collect();
+        if !changed.is_empty() {
+            println!("\nChanged Models ({}):", changed.len());
+            for m in changed {
+                let status_str = match (m.old_status, m.new_status) {
+                    (Some(a), Some(b)) if a == b => b.label().to_string(),
+                    (Some(a), Some(b)) => format!("{}->{}", a.label(), b.label()),
+                    (None, Some(b)) => format!("+{}", b.label()),
+                    (Some(a), None) => format!("-{}", a.label()),
+                    (None, None) => "-".to_string(),
+                };
+                println!(
+                    "  {:<9}  {:<10}  tris {:>8}  vram {:>11}  {}",
+                    m.change,
+                    status_str,
+                    format_signed_count(m.triangle_delta),
+                    format_signed_bytes(m.vram_delta),
+                    m.key
+                );
+            }
+        }
+    }
+}
+
+fn run_mcp_stdio_bridge(host: &str, port: u16, headless: bool) -> ExitCode {
     let stdin = io::stdin();
     let mut stdout = io::stdout();
 
@@ -1621,7 +2036,7 @@ fn run_mcp_stdio_bridge(host: &str, port: u16) -> ExitCode {
         let mut resp = post_jsonrpc(host, port, trimmed.as_bytes());
         if resp.is_err() {
             if method == "tools/call" && host == "127.0.0.1" {
-                if ensure_app_running(port).is_ok() {
+                if ensure_app_running(port, headless).is_ok() {
                     resp = post_jsonrpc(host, port, trimmed.as_bytes());
                 }
             } else if let Some(local) =
@@ -1666,15 +2081,18 @@ fn run_mcp_stdio_bridge(host: &str, port: u16) -> ExitCode {
     ExitCode::SUCCESS
 }
 
-fn ensure_app_running(port: u16) -> Result<(), String> {
+fn ensure_app_running(port: u16, headless: bool) -> Result<(), String> {
     let exe = std::env::current_exe().map_err(|e| e.to_string())?;
     let app_bin = exe.with_file_name("meshwatch");
     if !app_bin.exists() {
         return Err(format!("sibling binary not found at {}", app_bin.display()));
     }
 
-    ProcessCommand::new(&app_bin)
-        .arg("--mcp-port")
+    let mut cmd = ProcessCommand::new(&app_bin);
+    if headless {
+        cmd.arg("--headless");
+    }
+    cmd.arg("--mcp-port")
         .arg(port.to_string())
         .stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -1864,6 +2282,8 @@ fn fallback_tool_definitions() -> serde_json::Value {
                     "width": { "type": "integer", "minimum": 64, "maximum": 3840 },
                     "height": { "type": "integer", "minimum": 64, "maximum": 2160 },
                     "include_hud": { "type": "boolean" },
+                    "show_grid": { "type": "boolean" },
+                    "tight_frame": { "type": "boolean" },
                     "render_modes": {
                         "type": "array",
                         "items": { "type": "string", "enum": ["pbr_lit", "base_color", "normal", "metallic", "roughness", "emissive", "ao", "uvs", "uv_checker", "clay", "backfaces"] }
@@ -1874,6 +2294,50 @@ fn fallback_tool_definitions() -> serde_json::Value {
                     },
                     "save_path": { "type": "string" }
                 },
+                "additionalProperties": false
+            }
+        },
+        {
+            "name": "inspect_contact_sheet",
+            "description": "Load and validate a .glb/.gltf asset, render a tightly-framed labeled multi-view contact sheet PNG, and return the image together with validation report, metrics, textures, and an actionable fix_plan in one call.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string" },
+                    "texture_roots": { "type": "array", "items": { "type": "string" } },
+                    "prefer_ktx2": { "type": "boolean" },
+                    "width": { "type": "integer", "minimum": 128, "maximum": 1920 },
+                    "height": { "type": "integer", "minimum": 128, "maximum": 1920 },
+                    "show_grid": { "type": "boolean" },
+                    "tight_frame": { "type": "boolean" },
+                    "render_modes": {
+                        "type": "array",
+                        "items": { "type": "string", "enum": ["pbr_lit", "base_color", "normal", "metallic", "roughness", "emissive", "ao", "uvs", "uv_checker", "clay", "backfaces"] }
+                    },
+                    "camera_presets": {
+                        "type": "array",
+                        "items": { "type": "string", "enum": ["front", "back", "left", "right", "top", "bottom", "iso"] }
+                    },
+                    "save_path": { "type": "string" }
+                },
+                "required": ["path"],
+                "additionalProperties": false
+            }
+        },
+        {
+            "name": "diff_assets",
+            "description": "Compare two .glb/.gltf files or asset pack directories and return triangle, vertex, VRAM deltas plus new/fixed validation failures and warnings.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "old_path": { "type": "string" },
+                    "new_path": { "type": "string" },
+                    "preset": { "type": "string" },
+                    "texture_roots": { "type": "array", "items": { "type": "string" } },
+                    "prefer_ktx2": { "type": "boolean" },
+                    "top": { "type": "integer", "minimum": 0, "maximum": 100 }
+                },
+                "required": ["old_path", "new_path"],
                 "additionalProperties": false
             }
         }

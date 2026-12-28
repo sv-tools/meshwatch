@@ -342,7 +342,7 @@ struct GpuScene {
 }
 
 pub struct Renderer {
-    surface: wgpu::Surface<'static>,
+    surface: Option<wgpu::Surface<'static>>,
     device: wgpu::Device,
     queue: wgpu::Queue,
     config: wgpu::SurfaceConfiguration,
@@ -393,21 +393,6 @@ impl Renderer {
         }))
         .map_err(|e| format!("failed to acquire GPU adapter: {e}"))?;
 
-        let supports_bc_textures = adapter
-            .features()
-            .contains(wgpu::Features::TEXTURE_COMPRESSION_BC);
-        let required_features = if supports_bc_textures {
-            wgpu::Features::TEXTURE_COMPRESSION_BC
-        } else {
-            wgpu::Features::empty()
-        };
-        let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
-            label: Some("meshwatch-device"),
-            required_features,
-            ..Default::default()
-        }))
-        .map_err(|e| format!("failed to create GPU device: {e}"))?;
-
         let caps = surface.get_capabilities(&adapter);
         let format = caps
             .formats
@@ -427,7 +412,57 @@ impl Renderer {
             desired_maximum_frame_latency: 2,
             color_space: Default::default(),
         };
-        surface.configure(&device, &config);
+        Self::from_adapter(Some(surface), adapter, config)
+    }
+
+    /// Creates a windowless offscreen GPU renderer for `--headless` MCP & batch contact sheets.
+    pub fn new_headless() -> Result<Self, String> {
+        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
+        let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+            power_preference: wgpu::PowerPreference::HighPerformance,
+            compatible_surface: None,
+            force_fallback_adapter: false,
+            apply_limit_buckets: false,
+        }))
+        .map_err(|e| format!("failed to acquire headless GPU adapter: {e}"))?;
+
+        let config = wgpu::SurfaceConfiguration {
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+            format: wgpu::TextureFormat::Rgba8UnormSrgb,
+            width: 1280,
+            height: 800,
+            present_mode: wgpu::PresentMode::Fifo,
+            alpha_mode: wgpu::CompositeAlphaMode::Opaque,
+            view_formats: vec![],
+            desired_maximum_frame_latency: 2,
+            color_space: Default::default(),
+        };
+        Self::from_adapter(None, adapter, config)
+    }
+
+    fn from_adapter(
+        surface: Option<wgpu::Surface<'static>>,
+        adapter: wgpu::Adapter,
+        config: wgpu::SurfaceConfiguration,
+    ) -> Result<Self, String> {
+        let supports_bc_textures = adapter
+            .features()
+            .contains(wgpu::Features::TEXTURE_COMPRESSION_BC);
+        let required_features = if supports_bc_textures {
+            wgpu::Features::TEXTURE_COMPRESSION_BC
+        } else {
+            wgpu::Features::empty()
+        };
+        let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+            label: Some("meshwatch-device"),
+            required_features,
+            ..Default::default()
+        }))
+        .map_err(|e| format!("failed to create GPU device: {e}"))?;
+
+        if let Some(surface) = &surface {
+            surface.configure(&device, &config);
+        }
 
         let depth_view = create_depth_view(&device, config.width, config.height);
 
@@ -713,7 +748,9 @@ impl Renderer {
         }
         self.config.width = width;
         self.config.height = height;
-        self.surface.configure(&self.device, &self.config);
+        if let Some(surface) = &self.surface {
+            surface.configure(&self.device, &self.config);
+        }
         self.depth_view = create_depth_view(&self.device, width, height);
     }
 
@@ -1246,7 +1283,13 @@ impl Renderer {
                     .update_texture(&self.device, &self.queue, id, image_delta);
             }
         }
-        let output = match self.surface.get_current_texture() {
+        let Some(surface) = self.surface.as_ref() else {
+            for id in egui_output.textures_delta.free.drain() {
+                self.egui_renderer.free_texture(&id);
+            }
+            return Ok(());
+        };
+        let output = match surface.get_current_texture() {
             wgpu::CurrentSurfaceTexture::Success(tex)
             | wgpu::CurrentSurfaceTexture::Suboptimal(tex) => tex,
             wgpu::CurrentSurfaceTexture::Timeout | wgpu::CurrentSurfaceTexture::Occluded => {
@@ -1256,7 +1299,7 @@ impl Renderer {
                 return Ok(());
             }
             wgpu::CurrentSurfaceTexture::Outdated | wgpu::CurrentSurfaceTexture::Lost => {
-                self.surface.configure(&self.device, &self.config);
+                surface.configure(&self.device, &self.config);
                 for id in egui_output.textures_delta.free.drain() {
                     self.egui_renderer.free_texture(&id);
                 }

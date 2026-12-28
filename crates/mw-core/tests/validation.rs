@@ -494,3 +494,118 @@ max_resolution = 4096
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+#[test]
+fn missing_textures_rule_is_separate_and_embedded_uncompressed_warns_with_bc_savings() {
+    use mw_core::{
+        AssetMetrics, BoundingBox, LoadedAsset, MaterialInfo, MemoryFootprint, PivotMetrics,
+        TextureData, TexturePixelFormat, TextureUsage, TopologyStats, build_fix_plan,
+    };
+
+    // Synthetic asset with 1 missing external URI and 1 large embedded 2048x2048 RGBA8 PNG (21.3 MB VRAM -> 5.3 MB BC7)
+    let asset = LoadedAsset {
+        name: "embedded_heavy.glb".to_string(),
+        path: None,
+        primitives: Vec::new(),
+        materials: vec![MaterialInfo {
+            index: Some(0),
+            name: "Mat".to_string(),
+            base_color_factor: [1.0; 4],
+            metallic_factor: 0.0,
+            roughness_factor: 1.0,
+            emissive_factor: [0.0; 3],
+            double_sided: false,
+            base_color_texture: Some(0),
+            normal_texture: None,
+            metallic_roughness_texture: None,
+            occlusion_texture: None,
+            emissive_texture: None,
+        }],
+        textures: vec![TextureData {
+            index: 0,
+            name: Some("albedo_2k.png".to_string()),
+            width: 2048,
+            height: 2048,
+            format: TexturePixelFormat::Rgba8,
+            rgba8: Vec::new(),
+            usages: vec![TextureUsage::BaseColor],
+            is_external: false,
+            source_path: None,
+        }],
+        missing_textures: vec!["textures/missing_norm.png".to_string()],
+        ambiguous_textures: Vec::new(),
+        animation: None,
+        metrics: AssetMetrics {
+            vertex_count: 24,
+            triangle_count: 12,
+            primitive_count: 1,
+            material_count: 1,
+            texture_count: 1,
+            max_texture_width: 2048,
+            max_texture_height: 2048,
+            bounds: BoundingBox {
+                min: glam::Vec3::new(-0.5, 0.0, -0.5),
+                max: glam::Vec3::new(0.5, 1.0, 0.5),
+            },
+            topology: TopologyStats::default(),
+            vram: MemoryFootprint {
+                geometry_bytes: 1024,
+                texture_bytes: 22_369_621,
+                total_vram_bytes: 22_370_645,
+            },
+            pivot: PivotMetrics::default(),
+            animation_count: 0,
+            joint_count: 0,
+        },
+    };
+
+    let preset = ValidationPreset::default();
+    let report = validate_asset(&asset, &preset);
+
+    // textures.missing is its own rule, separate from textures.pbr_maps
+    let missing_chk = report
+        .checks
+        .iter()
+        .find(|c| c.id == "textures.missing")
+        .expect("textures.missing emitted");
+    assert_eq!(missing_chk.status, CheckStatus::Warn);
+    assert!(missing_chk.summary.contains("1 unresolved"));
+
+    let pbr_chk = report
+        .checks
+        .iter()
+        .find(|c| c.id == "textures.pbr_maps")
+        .expect("textures.pbr_maps emitted");
+    assert!(pbr_chk.summary.contains("Missing PBR maps: Normal"));
+    assert!(!pbr_chk.summary.contains("unresolved"));
+
+    // Large 2K embedded RGBA8 triggers textures.embedded_uncompressed WARN with BC7/BC5 savings
+    let emb_chk = report
+        .checks
+        .iter()
+        .find(|c| c.id == "textures.embedded_uncompressed")
+        .expect("textures.embedded_uncompressed emitted");
+    assert_eq!(emb_chk.status, CheckStatus::Warn);
+    assert!(emb_chk.summary.contains("BC7/BC5"));
+    assert!(emb_chk.summary.contains("saving"));
+
+    // Disabling warn_embedded_uncompressed_mb = 0.0 suppresses the warning
+    let mut disabled = preset.clone();
+    disabled.textures.warn_embedded_uncompressed_mb = 0.0;
+    let rep_disabled = validate_asset(&asset, &disabled);
+    assert!(
+        !rep_disabled
+            .checks
+            .iter()
+            .any(|c| c.id == "textures.embedded_uncompressed")
+    );
+
+    // Fix plan emits actionable items for missing files, missing PBR maps, and BC7/BC5 compression
+    let fixes = build_fix_plan(&asset, &report, &preset);
+    assert!(fixes.iter().any(|f| f.rule == "textures.missing"));
+    assert!(
+        fixes
+            .iter()
+            .any(|f| f.rule == "textures.embedded_uncompressed" && f.command_hint.is_some())
+    );
+}

@@ -112,6 +112,7 @@ struct TexturePatch {
     fail_on_missing_maps: Option<bool>,
     search_roots: Option<Vec<String>>,
     prefer_ktx2: Option<bool>,
+    warn_embedded_uncompressed_mb: Option<f32>,
 }
 
 /// Loaded project config (plain preset or full `.meshwatch.toml` with `[[overrides]]`).
@@ -372,6 +373,9 @@ fn apply_fields(
         }
         if let Some(v) = tx.prefer_ktx2 {
             preset.textures.prefer_ktx2 = v;
+        }
+        if let Some(v) = tx.warn_embedded_uncompressed_mb {
+            preset.textures.warn_embedded_uncompressed_mb = v.max(0.0);
         }
     }
 }

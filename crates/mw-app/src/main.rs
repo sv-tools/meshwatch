@@ -16,7 +16,7 @@ use crate::license::LicenseState;
 use crate::mcp::MenuExportKind;
 use crate::mcp::{
     AppEvent, BackgroundLoadResult, DEFAULT_MCP_PORT, LoadedBackgroundAsset, McpCommand,
-    McpToolOutput, spawn_mcp_server,
+    McpToolOutput, spawn_mcp_server, spawn_mcp_server_headless,
 };
 use crate::recent::RecentFiles;
 use crate::renderer::{
@@ -29,10 +29,10 @@ use crate::report_card::{
 use crate::watcher::HotReloader;
 use glam::Vec3;
 use mw_core::{
-    AnimationScratch, LoadOptions, LoadedAsset, ResolvedPreset, TextureUsage, ValidationPreset,
-    ValidationReport, attach_external_texture, export_glb, export_obj, export_ply, export_stl,
-    infer_texture_usage_from_path, load_asset_with_options, resolve_preset_for_asset,
-    validate_asset,
+    AnimationScratch, LoadOptions, LoadedAsset, ProjectConfig, ResolvedPreset, TextureUsage,
+    ValidationPreset, ValidationReport, attach_external_texture, build_fix_plan, diff_paths,
+    export_glb, export_obj, export_ply, export_stl, infer_texture_usage_from_path,
+    load_asset_with_options, resolve_preset_for_asset, validate_asset,
 };
 use serde_json::{Value, json};
 use std::collections::HashMap;
@@ -65,7 +65,7 @@ struct App {
     initial_paths: Vec<PathBuf>,
     extra_texture_roots: Vec<PathBuf>,
     cli_prefer_ktx2: bool,
-    event_proxy: EventLoopProxy<AppEvent>,
+    event_proxy: Option<EventLoopProxy<AppEvent>>,
     window: Option<Arc<Window>>,
     renderer: Option<Renderer>,
     egui_ctx: egui::Context,
@@ -119,7 +119,7 @@ impl App {
             initial_paths,
             extra_texture_roots,
             cli_prefer_ktx2,
-            event_proxy,
+            event_proxy: Some(event_proxy),
             window: None,
             renderer: None,
             egui_ctx: egui::Context::default(),
@@ -270,7 +270,9 @@ impl App {
         self.update_loading_indicator();
         self.request_redraw();
 
-        let proxy = self.event_proxy.clone();
+        let Some(proxy) = self.event_proxy.clone() else {
+            return;
+        };
         let cli_texture_roots = self.extra_texture_roots.clone();
         let cli_prefer_ktx2 = self.cli_prefer_ktx2;
         let _ = std::thread::Builder::new()
@@ -594,7 +596,7 @@ impl App {
     fn export_active_tab(&mut self, kind: MenuExportKind, path: &Path) {
         let result: Result<(), String> = match kind {
             MenuExportKind::ScreenshotPng => self
-                .capture_screenshot(None, None, false, Some(path.to_path_buf()))
+                .capture_screenshot(None, None, false, None, None, Some(path.to_path_buf()))
                 .map(|_| ()),
             MenuExportKind::ReportCardPng => self.export_report_card_png(path),
             MenuExportKind::ReportJson => {
@@ -1095,6 +1097,8 @@ impl App {
                 width,
                 height,
                 include_hud,
+                show_grid,
+                tight_frame,
                 render_modes,
                 camera_presets,
                 save_path,
@@ -1103,13 +1107,122 @@ impl App {
                     self.capture_multi_view_screenshot(
                         width,
                         height,
+                        show_grid,
+                        tight_frame,
                         &render_modes,
                         &camera_presets,
                         save_path,
                     )
                 } else {
-                    self.capture_screenshot(width, height, include_hud, save_path)
+                    self.capture_screenshot(
+                        width,
+                        height,
+                        include_hud,
+                        show_grid,
+                        tight_frame,
+                        save_path,
+                    )
                 }
+            }
+            McpCommand::InspectContactSheet {
+                path,
+                texture_roots,
+                prefer_ktx2,
+                width,
+                height,
+                show_grid,
+                tight_frame,
+                render_modes,
+                camera_presets,
+                save_path,
+            } => {
+                self.load_path(&path, true, &texture_roots, prefer_ktx2)?;
+                let effective_modes = if render_modes.is_empty() && camera_presets.is_empty() {
+                    vec![
+                        "pbr_lit".to_string(),
+                        "normal".to_string(),
+                        "roughness".to_string(),
+                        "uv_checker".to_string(),
+                    ]
+                } else {
+                    render_modes
+                };
+                let output = self.capture_multi_view_screenshot(
+                    width,
+                    height,
+                    show_grid.or(Some(false)),
+                    tight_frame.or(Some(true)),
+                    &effective_modes,
+                    &camera_presets,
+                    save_path,
+                )?;
+                match output {
+                    McpToolOutput::Screenshot {
+                        png_bytes,
+                        mut summary,
+                    } => {
+                        if let Some(tab) = self.active_tab() {
+                            let fix_plan = build_fix_plan(&tab.asset, &tab.report, &tab.preset);
+                            summary["status"] = json!(tab.report.overall);
+                            summary["metrics"] = json!(tab.asset.metrics);
+                            summary["report"] = json!(tab.report);
+                            summary["fix_plan"] = json!(fix_plan);
+                            summary["missing_textures"] = json!(tab.asset.missing_textures);
+                            summary["ambiguous_textures"] = json!(tab.asset.ambiguous_textures);
+                            summary["textures"] = json!(
+                                tab.asset
+                                    .textures
+                                    .iter()
+                                    .map(|tex| json!({
+                                        "index": tex.index,
+                                        "name": tex.name,
+                                        "width": tex.width,
+                                        "height": tex.height,
+                                        "format": tex.format.label(),
+                                        "usages": tex.usages,
+                                        "is_external": tex.is_external,
+                                        "source_path": tex.source_path,
+                                    }))
+                                    .collect::<Vec<_>>()
+                            );
+                        }
+                        Ok(McpToolOutput::Screenshot { png_bytes, summary })
+                    }
+                    other => Ok(other),
+                }
+            }
+            McpCommand::DiffAssets {
+                old_path,
+                new_path,
+                preset,
+                texture_roots,
+                prefer_ktx2,
+                top,
+            } => {
+                let explicit_cfg = match preset {
+                    Some(p) => Some(
+                        ProjectConfig::from_file(&p)
+                            .map_err(|e| format!("failed to load preset {}: {e}", p.display()))?,
+                    ),
+                    None => None,
+                };
+                let mut roots = self.extra_texture_roots.clone();
+                for r in texture_roots {
+                    if !roots.contains(&r) {
+                        roots.push(r);
+                    }
+                }
+                let report = diff_paths(
+                    &old_path,
+                    &new_path,
+                    explicit_cfg.as_ref(),
+                    &roots,
+                    self.cli_prefer_ktx2 || prefer_ktx2,
+                    top,
+                )?;
+                let val = serde_json::to_value(&report)
+                    .map_err(|e| format!("failed to serialize diff report: {e}"))?;
+                Ok(McpToolOutput::Json(val))
             }
         }
     }
@@ -1119,12 +1232,15 @@ impl App {
         width: Option<u32>,
         height: Option<u32>,
         include_hud: bool,
+        show_grid: Option<bool>,
+        tight_frame: Option<bool>,
         save_path: Option<PathBuf>,
     ) -> Result<McpToolOutput, String> {
-        let Some(window) = self.window.as_ref() else {
-            return Err("window is not initialized yet".to_string());
-        };
-        let scale = window.scale_factor() as f32;
+        let scale = self
+            .window
+            .as_ref()
+            .map(|w| w.scale_factor() as f32)
+            .unwrap_or(1.0);
         let (phys_w, phys_h) = self
             .renderer
             .as_ref()
@@ -1133,13 +1249,19 @@ impl App {
         let default_w = ((phys_w as f32) / scale.max(1.0)).round() as u32;
         let default_h = ((phys_h as f32) / scale.max(1.0)).round() as u32;
 
-        let out_w = width.unwrap_or(default_w.max(64)).clamp(64, 3840);
-        let out_h = height.unwrap_or(default_h.max(64)).clamp(64, 2160);
+        let req_w = width.unwrap_or(default_w.max(64));
+        let req_h = height.unwrap_or(default_h.max(64));
+        let out_w = req_w.clamp(64, 3840);
+        let out_h = req_h.clamp(64, 2160);
+        let clamped = (width.is_some() && out_w != req_w) || (height.is_some() && out_h != req_h);
         let shot_ppp = 1.0_f32;
 
         let active_id = self.active_tab_id;
         let compare_id = self.effective_compare_tab_id();
         let mut settings_copy = self.active_settings();
+        if let Some(g) = show_grid {
+            settings_copy.show_grid = g;
+        }
         let mut shot_viewport_rect = egui::Rect::from_min_size(
             egui::Pos2::ZERO,
             egui::vec2(out_w as f32 / shot_ppp, out_h as f32 / shot_ppp),
@@ -1197,7 +1319,13 @@ impl App {
             None
         };
 
-        let camera = self.active_camera().clone();
+        let mut camera = self.active_camera().clone();
+        if tight_frame == Some(true)
+            && let Some(bounds) = self.active_tab().map(|t| t.asset.metrics.bounds)
+        {
+            let aspect = (out_w as f32) / (out_h.max(1) as f32);
+            camera.frame_bounds_tight(bounds, aspect, 0.86);
+        }
         let active_name = self.active_tab().map(|t| t.asset.name.clone());
 
         let layout = match (active_id, compare_id) {
@@ -1236,35 +1364,53 @@ impl App {
                 .map_err(|e| format!("failed to write screenshot {}: {e}", path.display()))?;
         }
 
-        let summary = json!({
+        let mut summary = json!({
             "width": out_w,
             "height": out_h,
             "bytes": png_bytes.len(),
             "include_hud": include_hud,
+            "show_grid": settings_copy.show_grid,
             "render_mode": settings_copy.render_mode.as_id(),
             "asset": active_name,
             "active_tab_id": active_id,
             "open_tabs": self.tabs.len(),
             "saved_path": save_path,
         });
+        if clamped {
+            summary["clamped"] = json!(true);
+            summary["requested_width"] = json!(req_w);
+            summary["requested_height"] = json!(req_h);
+            summary["size_note"] = json!(format!(
+                "requested size {req_w}x{req_h} was clamped to {out_w}x{out_h} (allowed: 64..=3840 x 64..=2160)"
+            ));
+        }
 
         Ok(McpToolOutput::Screenshot { png_bytes, summary })
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn capture_multi_view_screenshot(
         &mut self,
         tile_width: Option<u32>,
         tile_height: Option<u32>,
+        show_grid: Option<bool>,
+        tight_frame: Option<bool>,
         render_mode_ids: &[String],
         camera_preset_ids: &[String],
         save_path: Option<PathBuf>,
     ) -> Result<McpToolOutput, String> {
         const MAX_TILES: usize = 16;
+        const MIN_TILE: u32 = 128;
+        const MAX_TILE: u32 = 1920;
 
-        let base_settings = self.active_settings();
+        let mut base_settings = self.active_settings();
+        if let Some(g) = show_grid {
+            base_settings.show_grid = g;
+        }
         let base_camera = self.active_camera().clone();
         let active_id = self.active_tab_id;
         let active_name = self.active_tab().map(|t| t.asset.name.clone());
+        let active_bounds = self.active_tab().map(|t| t.asset.metrics.bounds);
 
         let modes: Vec<RenderMode> = if render_mode_ids.is_empty() {
             vec![base_settings.render_mode]
@@ -1275,13 +1421,29 @@ impl App {
                 .collect::<Result<Vec<_>, _>>()?
         };
 
+        let req_tile_w = tile_width.unwrap_or(640);
+        let req_tile_h = tile_height.unwrap_or(480);
+        let tile_w = req_tile_w.clamp(MIN_TILE, MAX_TILE);
+        let tile_h = req_tile_h.clamp(MIN_TILE, MAX_TILE);
+        let clamped = (tile_width.is_some() && tile_w != req_tile_w)
+            || (tile_height.is_some() && tile_h != req_tile_h);
+        let tile_aspect = (tile_w as f32) / (tile_h.max(1) as f32);
+        let use_tight_frame = tight_frame.unwrap_or(true);
+
         let cam_specs: Vec<(Option<String>, OrbitCamera)> = if camera_preset_ids.is_empty() {
-            vec![(None, base_camera.clone())]
+            let mut cam = base_camera.clone();
+            if use_tight_frame && let Some(bounds) = active_bounds {
+                cam.frame_bounds_tight(bounds, tile_aspect, 0.86);
+            }
+            vec![(None, cam)]
         } else {
             let mut out = Vec::with_capacity(camera_preset_ids.len());
             for preset_id in camera_preset_ids {
                 let mut cam = base_camera.clone();
                 cam.apply_preset(preset_id)?;
+                if use_tight_frame && let Some(bounds) = active_bounds {
+                    cam.frame_bounds_tight(bounds, tile_aspect, 0.86);
+                }
                 out.push((Some(preset_id.to_ascii_lowercase()), cam));
             }
             out
@@ -1295,9 +1457,6 @@ impl App {
                 modes.len()
             ));
         }
-
-        let tile_w = tile_width.unwrap_or(640).clamp(128, 1920);
-        let tile_h = tile_height.unwrap_or(480).clamp(128, 1080);
 
         let (cols, rows) = if !render_mode_ids.is_empty() && !camera_preset_ids.is_empty() {
             (modes.len(), cam_specs.len())
@@ -1319,6 +1478,13 @@ impl App {
         let shot_ppp = 1.0_f32;
         let tile_rect =
             egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(tile_w as f32, tile_h as f32));
+        // Scale label font proportionally to tile size; painted directly via layer painter so it
+        // renders single-line (`layout_no_wrap`) at 100% full opacity from tile 0 with zero fade-in.
+        let font_size = ((tile_w.min(tile_h) as f32) * 0.048).clamp(16.0, 44.0);
+        let pad_x = (font_size * 0.55).round();
+        let pad_y = (font_size * 0.30).round();
+        let margin = (font_size * 0.55).round();
+        let corner_r = (font_size * 0.32).round().clamp(5.0, 12.0);
 
         let mut tile_meta = Vec::with_capacity(tile_count);
         let layout = SceneLayout::Single {
@@ -1348,27 +1514,37 @@ impl App {
                     .native_pixels_per_point = Some(shot_ppp);
 
                 let egui_out = self.egui_ctx.run_ui(raw_input, |ui| {
-                    egui::Area::new(egui::Id::unique("contact_sheet_tile_label"))
-                        .fixed_pos(egui::pos2(10.0, 10.0))
-                        .interactable(false)
-                        .show(ui.ctx(), |ui| {
-                            egui::Frame::NONE
-                                .fill(egui::Color32::from_rgba_unmultiplied(12, 15, 22, 215))
-                                .stroke(egui::Stroke::new(
-                                    1.0,
-                                    egui::Color32::from_rgba_unmultiplied(255, 255, 255, 38),
-                                ))
-                                .corner_radius(egui::CornerRadius::same(6))
-                                .inner_margin(egui::Margin::symmetric(10, 5))
-                                .show(ui, |ui| {
-                                    ui.label(
-                                        egui::RichText::new(&label)
-                                            .size(14.0)
-                                            .strong()
-                                            .color(egui::Color32::from_rgb(238, 242, 248)),
-                                    );
-                                });
-                        });
+                    let painter = ui.ctx().layer_painter(egui::LayerId::new(
+                        egui::Order::Foreground,
+                        egui::Id::unique("contact_sheet_label_layer"),
+                    ));
+                    let text_color = egui::Color32::from_rgb(248, 250, 252);
+                    let galley = ui.fonts_mut(|f| {
+                        f.layout_no_wrap(
+                            label.clone(),
+                            egui::FontId::proportional(font_size),
+                            text_color,
+                        )
+                    });
+                    let pill_pos = egui::pos2(margin, margin);
+                    let pill_size =
+                        egui::vec2(galley.size().x + pad_x * 2.0, galley.size().y + pad_y * 2.0);
+                    let pill_rect = egui::Rect::from_min_size(pill_pos, pill_size);
+                    painter.rect(
+                        pill_rect,
+                        egui::CornerRadius::same(corner_r as u8),
+                        egui::Color32::from_rgba_unmultiplied(10, 14, 22, 232),
+                        egui::Stroke::new(
+                            1.5,
+                            egui::Color32::from_rgba_unmultiplied(255, 255, 255, 56),
+                        ),
+                        egui::StrokeKind::Inside,
+                    );
+                    painter.galley(
+                        egui::pos2(pill_pos.x + pad_x, pill_pos.y + pad_y),
+                        galley,
+                        text_color,
+                    );
                 });
 
                 let mut tile_settings = base_settings;
@@ -1425,13 +1601,15 @@ impl App {
                 .map_err(|e| format!("failed to write screenshot {}: {e}", path.display()))?;
         }
 
-        let summary = json!({
+        let mut summary = json!({
             "width": canvas_w,
             "height": canvas_h,
             "tile_width": tile_w,
             "tile_height": tile_h,
             "cols": cols,
             "rows": rows,
+            "show_grid": base_settings.show_grid,
+            "tight_frame": use_tight_frame,
             "tiles": tile_meta,
             "bytes": png_bytes.len(),
             "asset": active_name,
@@ -1439,6 +1617,14 @@ impl App {
             "open_tabs": self.tabs.len(),
             "saved_path": save_path,
         });
+        if clamped {
+            summary["clamped"] = json!(true);
+            summary["requested_tile_width"] = json!(req_tile_w);
+            summary["requested_tile_height"] = json!(req_tile_h);
+            summary["size_note"] = json!(format!(
+                "requested tile size {req_tile_w}x{req_tile_h} was clamped to {tile_w}x{tile_h} (allowed: {MIN_TILE}..={MAX_TILE} x {MIN_TILE}..={MAX_TILE})"
+            ));
+        }
 
         Ok(McpToolOutput::Screenshot { png_bytes, summary })
     }
@@ -1811,7 +1997,9 @@ impl ApplicationHandler<AppEvent> for App {
         self.egui_state = Some(egui_state);
 
         #[cfg(target_os = "macos")]
-        macos::install_app_icon_and_menus(self.event_proxy.clone(), self.recent.entries());
+        if let Some(proxy) = self.event_proxy.clone() {
+            macos::install_app_icon_and_menus(proxy, self.recent.entries());
+        }
 
         let mut initial = std::mem::take(&mut self.initial_paths);
         #[cfg(target_os = "macos")]
@@ -2072,6 +2260,7 @@ struct LaunchArgs {
     initial_paths: Vec<PathBuf>,
     texture_roots: Vec<PathBuf>,
     prefer_ktx2: bool,
+    headless: bool,
     mcp_port: Option<u16>,
 }
 
@@ -2094,52 +2283,201 @@ fn is_image_path(path: &Path) -> bool {
         })
 }
 
-fn parse_launch_args() -> LaunchArgs {
+enum LaunchAction {
+    Run(LaunchArgs),
+    Help,
+    Version,
+    Error(String),
+}
+
+fn print_help() {
+    println!(
+        "meshwatch {} — {}\n\n\
+         USAGE:\n\
+         \x20   meshwatch [OPTIONS] [FILES...]\n\n\
+         ARGS:\n\
+         \x20   [FILES...]                  One or more .glb/.gltf assets or textures to open\n\n\
+         OPTIONS:\n\
+         \x20   --headless                  Run windowless offscreen GPU MCP server (ideal for CI & AI agents)\n\
+         \x20   --texture-root <DIR>        Extra root directory searched for external textures (repeatable)\n\
+         \x20   --prefer-ktx2               Prefer sibling .ktx2 textures when glTF references .png/.jpg\n\
+         \x20   --mcp-port <PORT>           Port for local Streamable HTTP MCP server (default: 7842, 0 disables)\n\
+         \x20   --no-mcp                    Disable the embedded local MCP server\n\
+         \x20   -h, --help                  Print help information and exit\n\
+         \x20   -V, --version               Print version information and exit\n\n\
+         For headless batch validation, summaries, diffs, and format conversion, use `meshwatch-cli`.",
+        mw_core::about::VERSION,
+        mw_core::about::DESCRIPTION
+    );
+}
+
+fn parse_launch_args<I: IntoIterator<Item = String>>(iter: I) -> LaunchAction {
     let mut initial_paths = Vec::new();
     let mut texture_roots = Vec::new();
     let mut prefer_ktx2 = false;
+    let mut headless = false;
     let mut mcp_port = std::env::var("MESHWATCH_MCP_PORT")
         .ok()
         .and_then(|s| s.parse::<u16>().ok())
         .or(Some(DEFAULT_MCP_PORT));
 
-    let mut args = std::env::args().skip(1);
+    let mut args = iter.into_iter();
+    let mut positional_only = false;
     while let Some(arg) = args.next() {
-        if arg == "--no-mcp" {
+        if positional_only {
+            initial_paths.push(PathBuf::from(arg));
+            continue;
+        }
+        if arg == "--" {
+            positional_only = true;
+        } else if arg == "-h" || arg == "--help" {
+            return LaunchAction::Help;
+        } else if arg == "-V" || arg == "--version" {
+            return LaunchAction::Version;
+        } else if arg == "--headless" {
+            headless = true;
+        } else if arg == "--no-mcp" {
             mcp_port = None;
         } else if arg == "--prefer-ktx2" {
             prefer_ktx2 = true;
         } else if arg == "--mcp-port" {
-            if let Some(val) = args.next()
-                && let Ok(p) = val.parse::<u16>()
-            {
-                mcp_port = if p == 0 { None } else { Some(p) };
+            match args.next().and_then(|v| v.parse::<u16>().ok()) {
+                Some(p) => mcp_port = if p == 0 { None } else { Some(p) },
+                None => {
+                    return LaunchAction::Error(
+                        "expected numeric port after --mcp-port".to_string(),
+                    );
+                }
             }
         } else if let Some(val) = arg.strip_prefix("--mcp-port=") {
-            if let Ok(p) = val.parse::<u16>() {
-                mcp_port = if p == 0 { None } else { Some(p) };
+            match val.parse::<u16>() {
+                Ok(p) => mcp_port = if p == 0 { None } else { Some(p) },
+                Err(_) => {
+                    return LaunchAction::Error(format!("invalid port '{val}' for --mcp-port"));
+                }
             }
         } else if arg == "--texture-root" {
-            if let Some(val) = args.next() {
-                texture_roots.push(PathBuf::from(val));
+            match args.next() {
+                Some(val) => texture_roots.push(PathBuf::from(val)),
+                None => {
+                    return LaunchAction::Error(
+                        "expected directory path after --texture-root".to_string(),
+                    );
+                }
             }
         } else if let Some(val) = arg.strip_prefix("--texture-root=") {
             texture_roots.push(PathBuf::from(val));
-        } else if !arg.starts_with('-') {
+        } else if arg.starts_with("-psn_") {
+            // macOS LaunchServices passes -psn_<id> when opening a .app bundle from Finder.
+            continue;
+        } else if arg.starts_with('-') {
+            return LaunchAction::Error(format!(
+                "unknown option '{arg}' (run `meshwatch --help` for usage)"
+            ));
+        } else {
             initial_paths.push(PathBuf::from(arg));
         }
     }
 
-    LaunchArgs {
+    LaunchAction::Run(LaunchArgs {
         initial_paths,
         texture_roots,
         prefer_ktx2,
+        headless,
         mcp_port,
+    })
+}
+
+fn run_headless(args: LaunchArgs) {
+    let port = args.mcp_port.unwrap_or(DEFAULT_MCP_PORT);
+    let renderer = match Renderer::new_headless() {
+        Ok(r) => r,
+        Err(err) => {
+            eprintln!("error: failed to initialize headless GPU renderer: {err}");
+            std::process::exit(1);
+        }
+    };
+    let (tx, rx) = std::sync::mpsc::channel();
+    let bound_port = match spawn_mcp_server_headless(port, tx) {
+        Ok(p) => {
+            eprintln!("meshwatch (headless) MCP server listening at http://127.0.0.1:{p}/mcp");
+            p
+        }
+        Err(err) => {
+            eprintln!("error: {err}");
+            std::process::exit(1);
+        }
+    };
+
+    let hud = HudState {
+        mcp_port: Some(bound_port),
+        hot_reload_enabled: false,
+        ..Default::default()
+    };
+    let watcher = HotReloader::start(false, |_| {});
+    let mut app = App {
+        initial_paths: Vec::new(),
+        extra_texture_roots: args.texture_roots,
+        cli_prefer_ktx2: args.prefer_ktx2,
+        event_proxy: None,
+        window: None,
+        renderer: Some(renderer),
+        egui_ctx: egui::Context::default(),
+        egui_state: None,
+        tabs: Vec::new(),
+        active_tab_id: None,
+        compare_tab_id: None,
+        next_tab_id: 1,
+        fallback_camera: OrbitCamera::default(),
+        fallback_settings: ViewSettings::default(),
+        hud,
+        preset: ValidationPreset::default(),
+        recent: RecentFiles::load_default(),
+        license: LicenseState::load_default(),
+        watcher,
+        next_load_id: 1,
+        pending_loads: Vec::new(),
+        latest_load_by_path: HashMap::new(),
+        left_pressed: false,
+        right_pressed: false,
+        middle_pressed: false,
+        modifiers: ModifiersState::empty(),
+        last_cursor: None,
+        last_frame_instant: Instant::now(),
+    };
+
+    for path in &args.initial_paths {
+        if let Err(err) = app.load_path(path, true, &[], None) {
+            eprintln!("warning: {err}");
+        }
+    }
+
+    while let Ok(req) = rx.recv() {
+        let result = app.handle_mcp_command(req.command);
+        let _ = req.reply.send(result);
     }
 }
 
 fn main() {
-    let args = parse_launch_args();
+    let args = match parse_launch_args(std::env::args().skip(1)) {
+        LaunchAction::Run(a) => a,
+        LaunchAction::Help => {
+            print_help();
+            return;
+        }
+        LaunchAction::Version => {
+            println!("meshwatch {}", mw_core::about::VERSION);
+            return;
+        }
+        LaunchAction::Error(msg) => {
+            eprintln!("error: {msg}");
+            std::process::exit(2);
+        }
+    };
+    if args.headless {
+        run_headless(args);
+        return;
+    }
     let event_loop = EventLoop::<AppEvent>::with_user_event()
         .build()
         .expect("failed to create event loop");
@@ -2169,4 +2507,37 @@ fn main() {
         event_loop.create_proxy(),
     );
     event_loop.run_app(&mut app).expect("event loop error");
+}
+
+#[cfg(test)]
+mod launch_args_tests {
+    use super::*;
+
+    #[test]
+    fn help_version_and_unknown_flags_parse_without_launching_gui() {
+        assert!(matches!(
+            parse_launch_args(["--help".to_string()]),
+            LaunchAction::Help
+        ));
+        assert!(matches!(
+            parse_launch_args(["-h".to_string()]),
+            LaunchAction::Help
+        ));
+        assert!(matches!(
+            parse_launch_args(["--version".to_string()]),
+            LaunchAction::Version
+        ));
+        assert!(matches!(
+            parse_launch_args(["-V".to_string()]),
+            LaunchAction::Version
+        ));
+        assert!(matches!(
+            parse_launch_args(["--bogus".to_string()]),
+            LaunchAction::Error(_)
+        ));
+        assert!(matches!(
+            parse_launch_args(["-psn_0_12345".to_string(), "model.glb".to_string()]),
+            LaunchAction::Run(a) if a.initial_paths == vec![PathBuf::from("model.glb")]
+        ));
+    }
 }

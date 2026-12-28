@@ -2,7 +2,7 @@ use serde_json::{Value, json};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::PathBuf;
-use std::sync::mpsc::{self, SyncSender};
+use std::sync::mpsc::{self, Sender, SyncSender};
 use std::thread;
 use std::time::Duration;
 use winit::event_loop::EventLoopProxy;
@@ -136,9 +136,31 @@ pub enum McpCommand {
         width: Option<u32>,
         height: Option<u32>,
         include_hud: bool,
+        show_grid: Option<bool>,
+        tight_frame: Option<bool>,
         render_modes: Vec<String>,
         camera_presets: Vec<String>,
         save_path: Option<PathBuf>,
+    },
+    InspectContactSheet {
+        path: PathBuf,
+        texture_roots: Vec<PathBuf>,
+        prefer_ktx2: Option<bool>,
+        width: Option<u32>,
+        height: Option<u32>,
+        show_grid: Option<bool>,
+        tight_frame: Option<bool>,
+        render_modes: Vec<String>,
+        camera_presets: Vec<String>,
+        save_path: Option<PathBuf>,
+    },
+    DiffAssets {
+        old_path: PathBuf,
+        new_path: PathBuf,
+        preset: Option<PathBuf>,
+        texture_roots: Vec<PathBuf>,
+        prefer_ktx2: bool,
+        top: usize,
     },
 }
 
@@ -148,8 +170,23 @@ pub enum McpToolOutput {
     Screenshot { png_bytes: Vec<u8>, summary: Value },
 }
 
-/// Starts a lightweight local Streamable HTTP MCP server on `127.0.0.1:<port>`.
+#[derive(Clone)]
+enum McpDispatcher {
+    EventLoop(EventLoopProxy<AppEvent>),
+    Channel(Sender<McpRequest>),
+}
+
+/// Starts a lightweight local Streamable HTTP MCP server on `127.0.0.1:<port>` backed by a winit EventLoop.
 pub fn spawn_mcp_server(port: u16, proxy: EventLoopProxy<AppEvent>) -> Result<u16, String> {
+    spawn_mcp_server_with_dispatcher(port, McpDispatcher::EventLoop(proxy))
+}
+
+/// Starts the local Streamable HTTP MCP server on `127.0.0.1:<port>` for `--headless` offscreen mode.
+pub fn spawn_mcp_server_headless(port: u16, tx: Sender<McpRequest>) -> Result<u16, String> {
+    spawn_mcp_server_with_dispatcher(port, McpDispatcher::Channel(tx))
+}
+
+fn spawn_mcp_server_with_dispatcher(port: u16, dispatcher: McpDispatcher) -> Result<u16, String> {
     let listener = TcpListener::bind(("127.0.0.1", port))
         .map_err(|e| format!("failed to bind MCP server on 127.0.0.1:{port}: {e}"))?;
     let bound_port = listener.local_addr().map(|a| a.port()).unwrap_or(port);
@@ -158,9 +195,9 @@ pub fn spawn_mcp_server(port: u16, proxy: EventLoopProxy<AppEvent>) -> Result<u1
         .name("meshwatch-mcp".to_string())
         .spawn(move || {
             for stream in listener.incoming().flatten() {
-                let proxy = proxy.clone();
+                let disp = dispatcher.clone();
                 thread::spawn(move || {
-                    let _ = handle_connection(stream, proxy, bound_port);
+                    let _ = handle_connection(stream, disp, bound_port);
                 });
             }
         })
@@ -171,7 +208,7 @@ pub fn spawn_mcp_server(port: u16, proxy: EventLoopProxy<AppEvent>) -> Result<u1
 
 fn handle_connection(
     mut stream: TcpStream,
-    proxy: EventLoopProxy<AppEvent>,
+    dispatcher: McpDispatcher,
     port: u16,
 ) -> std::io::Result<()> {
     let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
@@ -242,7 +279,7 @@ fn handle_connection(
                 }
             };
 
-            match handle_jsonrpc(&req, &proxy) {
+            match handle_jsonrpc(&req, &dispatcher) {
                 Some(resp) => write_http_response(
                     &mut stream,
                     "200 OK",
@@ -283,7 +320,7 @@ fn write_http_response(
     stream.flush()
 }
 
-fn handle_jsonrpc(req: &Value, proxy: &EventLoopProxy<AppEvent>) -> Option<Value> {
+fn handle_jsonrpc(req: &Value, dispatcher: &McpDispatcher) -> Option<Value> {
     let method = req.get("method").and_then(Value::as_str).unwrap_or("");
     let id = req.get("id").cloned();
 
@@ -342,7 +379,7 @@ fn handle_jsonrpc(req: &Value, proxy: &EventLoopProxy<AppEvent>) -> Option<Value
                 }
             };
 
-            let result = dispatch_to_app(proxy, cmd);
+            let result = dispatch_to_app(dispatcher, cmd);
             let payload = match result {
                 Ok(McpToolOutput::Json(val)) => json!({
                     "content": [{
@@ -384,14 +421,20 @@ fn handle_jsonrpc(req: &Value, proxy: &EventLoopProxy<AppEvent>) -> Option<Value
 }
 
 fn dispatch_to_app(
-    proxy: &EventLoopProxy<AppEvent>,
+    dispatcher: &McpDispatcher,
     command: McpCommand,
 ) -> Result<McpToolOutput, String> {
     let (tx, rx) = mpsc::sync_channel(1);
-    proxy
-        .send_event(AppEvent::Mcp(McpRequest { command, reply: tx }))
-        .map_err(|_| "meshwatch event loop is closed".to_string())?;
-    rx.recv_timeout(Duration::from_secs(10))
+    let req = McpRequest { command, reply: tx };
+    match dispatcher {
+        McpDispatcher::EventLoop(proxy) => proxy
+            .send_event(AppEvent::Mcp(req))
+            .map_err(|_| "meshwatch event loop is closed".to_string())?,
+        McpDispatcher::Channel(sender) => sender
+            .send(req)
+            .map_err(|_| "meshwatch headless loop is closed".to_string())?,
+    }
+    rx.recv_timeout(Duration::from_secs(30))
         .map_err(|e| format!("timed out waiting for meshwatch response: {e}"))?
 }
 
@@ -582,12 +625,103 @@ fn parse_tool_call(name: &str, args: &Value) -> Result<McpCommand, String> {
                     .get("include_hud")
                     .and_then(Value::as_bool)
                     .unwrap_or(true),
+                show_grid: args.get("show_grid").and_then(Value::as_bool),
+                tight_frame: args.get("tight_frame").and_then(Value::as_bool),
                 render_modes,
                 camera_presets,
                 save_path: args
                     .get("save_path")
                     .and_then(Value::as_str)
                     .map(PathBuf::from),
+            })
+        }
+        "inspect_contact_sheet" => {
+            let path = args
+                .get("path")
+                .and_then(Value::as_str)
+                .ok_or_else(|| "missing required string argument 'path'".to_string())?;
+            let texture_roots = args
+                .get("texture_roots")
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(Value::as_str)
+                        .map(PathBuf::from)
+                        .collect()
+                })
+                .unwrap_or_default();
+            let render_modes = args
+                .get("render_modes")
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(Value::as_str)
+                        .map(str::to_string)
+                        .collect()
+                })
+                .unwrap_or_default();
+            let camera_presets = args
+                .get("camera_presets")
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(Value::as_str)
+                        .map(str::to_string)
+                        .collect()
+                })
+                .unwrap_or_default();
+            Ok(McpCommand::InspectContactSheet {
+                path: PathBuf::from(path),
+                texture_roots,
+                prefer_ktx2: args.get("prefer_ktx2").and_then(Value::as_bool),
+                width: args.get("width").and_then(Value::as_u64).map(|v| v as u32),
+                height: args.get("height").and_then(Value::as_u64).map(|v| v as u32),
+                show_grid: args.get("show_grid").and_then(Value::as_bool),
+                tight_frame: args.get("tight_frame").and_then(Value::as_bool),
+                render_modes,
+                camera_presets,
+                save_path: args
+                    .get("save_path")
+                    .and_then(Value::as_str)
+                    .map(PathBuf::from),
+            })
+        }
+        "diff_assets" => {
+            let old_path = args
+                .get("old_path")
+                .and_then(Value::as_str)
+                .ok_or_else(|| "missing required string argument 'old_path'".to_string())?;
+            let new_path = args
+                .get("new_path")
+                .and_then(Value::as_str)
+                .ok_or_else(|| "missing required string argument 'new_path'".to_string())?;
+            let texture_roots = args
+                .get("texture_roots")
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(Value::as_str)
+                        .map(PathBuf::from)
+                        .collect()
+                })
+                .unwrap_or_default();
+            Ok(McpCommand::DiffAssets {
+                old_path: PathBuf::from(old_path),
+                new_path: PathBuf::from(new_path),
+                preset: args
+                    .get("preset")
+                    .and_then(Value::as_str)
+                    .map(PathBuf::from),
+                texture_roots,
+                prefer_ktx2: args
+                    .get("prefer_ktx2")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false),
+                top: args
+                    .get("top")
+                    .and_then(Value::as_u64)
+                    .map(|v| v as usize)
+                    .unwrap_or(5),
             })
         }
         other => Err(format!("unknown tool: {other}")),
@@ -812,17 +946,25 @@ fn tool_definitions() -> Value {
                         "type": "integer",
                         "minimum": 64,
                         "maximum": 3840,
-                        "description": "Output image width in pixels (for single view: default current logical window width; for multi-view contact sheet: per-tile width, default 640)."
+                        "description": "Output image width in pixels (single view: 64..=3840, default window width; multi-view contact sheet: per-tile width 128..=1920, default 640)."
                     },
                     "height": {
                         "type": "integer",
                         "minimum": 64,
                         "maximum": 2160,
-                        "description": "Output image height in pixels (for single view: default current logical window height; for multi-view contact sheet: per-tile height, default 480)."
+                        "description": "Output image height in pixels (single view: 64..=2160, default window height; multi-view contact sheet: per-tile height 128..=1920, default 480)."
                     },
                     "include_hud": {
                         "type": "boolean",
                         "description": "Include the toolbar and inspector HUD overlay on single-view captures (default true; set false for a clean 3D-only render). Ignored on multi-view contact sheets."
+                    },
+                    "show_grid": {
+                        "type": "boolean",
+                        "description": "Override visibility of the 1m floor grid and XYZ axes for this capture only (does not alter live viewer state)."
+                    },
+                    "tight_frame": {
+                        "type": "boolean",
+                        "description": "Tightly frame the active model's bounding box to fill ~86% of the tile/frame (default true on multi-view contact sheets, false on single-view captures)."
                     },
                     "render_modes": {
                         "type": "array",
@@ -845,6 +987,56 @@ fn tool_definitions() -> Value {
                         "description": "Optional file path where the captured PNG will also be saved."
                     }
                 },
+                "additionalProperties": false
+            }
+        },
+        {
+            "name": "inspect_contact_sheet",
+            "description": "One-call visual QA tool: loads and validates a .glb/.gltf asset, renders a tightly-framed labeled multi-view contact sheet PNG (defaulting to pbr_lit, normal, roughness, uv_checker with grid hidden), and returns the PNG image alongside validation report, metrics, textures, and an actionable fix_plan.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string", "description": "Path to a .glb or .gltf file on disk." },
+                    "texture_roots": { "type": "array", "items": { "type": "string" } },
+                    "prefer_ktx2": { "type": "boolean" },
+                    "width": { "type": "integer", "minimum": 128, "maximum": 1920, "description": "Per-tile width in pixels (default 640)." },
+                    "height": { "type": "integer", "minimum": 128, "maximum": 1920, "description": "Per-tile height in pixels (default 480)." },
+                    "show_grid": { "type": "boolean", "description": "Show 1m floor grid and XYZ axes (default false for clean contact sheets)." },
+                    "tight_frame": { "type": "boolean", "description": "Tightly frame the model in each tile (default true)." },
+                    "render_modes": {
+                        "type": "array",
+                        "items": {
+                            "type": "string",
+                            "enum": ["pbr_lit", "base_color", "normal", "metallic", "roughness", "emissive", "ao", "uvs", "uv_checker", "clay", "backfaces"]
+                        }
+                    },
+                    "camera_presets": {
+                        "type": "array",
+                        "items": {
+                            "type": "string",
+                            "enum": ["front", "back", "left", "right", "top", "bottom", "iso"]
+                        }
+                    },
+                    "save_path": { "type": "string" }
+                },
+                "required": ["path"],
+                "additionalProperties": false
+            }
+        },
+        {
+            "name": "diff_assets",
+            "description": "Compare two .glb/.gltf files or asset pack directories and return triangle, vertex, VRAM deltas plus new/fixed validation failures and warnings.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "old_path": { "type": "string", "description": "Baseline (old) file or pack directory." },
+                    "new_path": { "type": "string", "description": "Updated (new) file or pack directory." },
+                    "preset": { "type": "string", "description": "Optional .meshwatch.toml or preset file path." },
+                    "texture_roots": { "type": "array", "items": { "type": "string" } },
+                    "prefer_ktx2": { "type": "boolean" },
+                    "top": { "type": "integer", "minimum": 0, "maximum": 100, "description": "Max top triangle/VRAM deltas to list (default 5)." }
+                },
+                "required": ["old_path", "new_path"],
                 "additionalProperties": false
             }
         }
@@ -937,6 +1129,8 @@ mod tests {
                 "width": 800,
                 "height": 600,
                 "include_hud": false,
+                "show_grid": false,
+                "tight_frame": true,
                 "render_modes": ["pbr_lit", "normal"],
                 "camera_presets": ["front", "back"]
             }),
@@ -948,6 +1142,8 @@ mod tests {
                 width: Some(800),
                 height: Some(600),
                 include_hud: false,
+                show_grid: Some(false),
+                tight_frame: Some(true),
                 ref render_modes,
                 ref camera_presets,
                 save_path: None

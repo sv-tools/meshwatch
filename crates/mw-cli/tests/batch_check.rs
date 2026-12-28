@@ -313,6 +313,82 @@ max_triangles = 100
             .unwrap()
             > 0
     );
+    // Zero-valued peaks report asset=null in JSON and "none" in --summary text
+    assert!(parsed["summary"]["peaks"]["non_manifold_edges"]["asset"].is_null());
+    assert!(stdout.contains("Non-Manifold Edges:"));
+    assert!(stdout.contains("0  none"));
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn cli_diff_compares_packs_and_files_for_deltas_and_regressions() {
+    let tmp = std::env::temp_dir().join("meshwatch_cli_diff_test");
+    let old_pack = tmp.join("old_pack");
+    let new_pack = tmp.join("new_pack");
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(&old_pack).unwrap();
+    std::fs::create_dir_all(&new_pack).unwrap();
+
+    let valid = workspace_root().join("assets/cube_valid.glb");
+    let open_box = workspace_root().join("assets/open_box_issues.glb");
+
+    // old_pack: a.glb (failing open_box), b.glb (valid cube), removed.glb (valid cube)
+    std::fs::copy(&open_box, old_pack.join("a.glb")).unwrap();
+    std::fs::copy(&valid, old_pack.join("b.glb")).unwrap();
+    std::fs::copy(&valid, old_pack.join("removed.glb")).unwrap();
+
+    // new_pack: a.glb (FIXED -> valid cube), b.glb (REGRESSED -> open_box), added.glb (valid cube)
+    std::fs::copy(&valid, new_pack.join("a.glb")).unwrap();
+    std::fs::copy(&open_box, new_pack.join("b.glb")).unwrap();
+    std::fs::copy(&valid, new_pack.join("added.glb")).unwrap();
+
+    let out = Command::new(cli_bin())
+        .args([
+            "diff",
+            old_pack.to_str().unwrap(),
+            new_pack.to_str().unwrap(),
+            "--summary",
+        ])
+        .output()
+        .expect("run meshwatch-cli diff --summary");
+    assert!(out.status.success());
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains("New Failures (1):"), "stdout={stdout}");
+    assert!(stdout.contains("Fixed Failures (1):"), "stdout={stdout}");
+    assert!(
+        stdout.contains("Largest Triangle Deltas:"),
+        "stdout={stdout}"
+    );
+    assert!(stdout.contains("Largest VRAM Deltas:"), "stdout={stdout}");
+
+    // --fail-on-regression exits 1 when new failures exist
+    let out_gate = Command::new(cli_bin())
+        .args([
+            "diff",
+            old_pack.to_str().unwrap(),
+            new_pack.to_str().unwrap(),
+            "--fail-on-regression",
+            "--json",
+        ])
+        .output()
+        .expect("run meshwatch-cli diff --fail-on-regression --json");
+    assert_eq!(out_gate.status.code(), Some(1));
+    let parsed: serde_json::Value = serde_json::from_slice(&out_gate.stdout).unwrap();
+    assert_eq!(parsed["added_count"], 1);
+    assert_eq!(parsed["removed_count"], 1);
+    assert_eq!(parsed["new_failures"].as_array().unwrap().len(), 1);
+    assert_eq!(parsed["fixed_failures"].as_array().unwrap().len(), 1);
+
+    // Single-file check --fix-plan prints actionable Blender hints
+    let out_fix = Command::new(cli_bin())
+        .args(["check", "--fix-plan", open_box.to_str().unwrap()])
+        .output()
+        .expect("run check --fix-plan");
+    assert_eq!(out_fix.status.code(), Some(1));
+    let fix_stdout = String::from_utf8_lossy(&out_fix.stdout);
+    assert!(fix_stdout.contains("Fix Plan:"), "stdout={fix_stdout}");
+    assert!(fix_stdout.contains("Blender:"), "stdout={fix_stdout}");
 
     let _ = std::fs::remove_dir_all(&tmp);
 }

@@ -138,6 +138,62 @@ impl OrbitCamera {
         Ok(())
     }
 
+    /// Auto-frames the camera tightly around an asset's bounding box while preserving the
+    /// current `yaw` and `pitch`, filling approximately `fill_ratio` (e.g. `0.86`) of the viewport
+    /// height/width without clipping any AABB corner.
+    pub fn frame_bounds_tight(&mut self, bounds: BoundingBox, aspect: f32, fill_ratio: f32) {
+        if !bounds.is_valid() {
+            return;
+        }
+
+        let center = bounds.center();
+        let aspect = aspect.max(0.01);
+        let fill = fill_ratio.clamp(0.2, 0.98);
+        let tan_half_y = (self.fov_y * 0.5).tan().max(0.05) * fill;
+        let tan_half_x = tan_half_y * aspect;
+
+        // Unit vector from target toward eye (same convention as eye_position)
+        let cos_pitch = self.pitch.cos();
+        let to_eye = Vec3::new(
+            self.yaw.sin() * cos_pitch,
+            self.pitch.sin(),
+            self.yaw.cos() * cos_pitch,
+        )
+        .normalize_or(Vec3::Z);
+        let forward = -to_eye;
+        let right = forward.cross(Vec3::Y).normalize_or(Vec3::X);
+        let up = right.cross(forward).normalize_or(Vec3::Y);
+
+        let min = bounds.min;
+        let max = bounds.max;
+        let corners = [
+            Vec3::new(min.x, min.y, min.z),
+            Vec3::new(max.x, min.y, min.z),
+            Vec3::new(min.x, max.y, min.z),
+            Vec3::new(max.x, max.y, min.z),
+            Vec3::new(min.x, min.y, max.z),
+            Vec3::new(max.x, min.y, max.z),
+            Vec3::new(min.x, max.y, max.z),
+            Vec3::new(max.x, max.y, max.z),
+        ];
+
+        let mut required_dist = 0.05_f32;
+        for c in corners {
+            let rel = c - center;
+            let px = rel.dot(right).abs();
+            let py = rel.dot(up).abs();
+            // Positive along to_eye means closer to the camera, so we must push the camera back by +pz
+            let pz = rel.dot(to_eye);
+            let dist_x = px / tan_half_x + pz;
+            let dist_y = py / tan_half_y + pz;
+            required_dist = required_dist.max(dist_x).max(dist_y);
+        }
+
+        self.target = center;
+        self.distance = required_dist.clamp(0.08, 2000.0);
+        self.update_clip_planes();
+    }
+
     pub fn update_clip_planes(&mut self) {
         self.near = (self.distance * 0.005).clamp(0.001, 0.5);
         self.far = (self.distance * 50.0).max(100.0);
@@ -160,5 +216,21 @@ mod tests {
         assert!(cam.distance > 1.5);
         let vp = cam.view_proj(16.0 / 9.0);
         assert!(vp.is_finite());
+
+        // Tight framing brings the camera closer while keeping all 8 AABB corners inside clip space
+        let loose_dist = cam.distance;
+        cam.frame_bounds_tight(bounds, 4.0 / 3.0, 0.86);
+        assert!(cam.distance < loose_dist);
+        let tight_vp = cam.view_proj(4.0 / 3.0);
+        for sx in [-0.5_f32, 0.5] {
+            for sy in [0.0_f32, 1.0] {
+                for sz in [-0.5_f32, 0.5] {
+                    let clip = tight_vp * glam::Vec4::new(sx, sy, sz, 1.0);
+                    let ndc = clip.truncate() / clip.w;
+                    assert!(ndc.x.abs() <= 0.92, "ndc.x out of bounds: {}", ndc.x);
+                    assert!(ndc.y.abs() <= 0.92, "ndc.y out of bounds: {}", ndc.y);
+                }
+            }
+        }
     }
 }

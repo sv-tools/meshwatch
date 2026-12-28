@@ -205,6 +205,14 @@ pub struct TextureRules {
     /// (for accurate compressed BCn VRAM estimation and native GPU loading).
     #[serde(default)]
     pub prefer_ktx2: bool,
+    /// Warn when total VRAM of embedded uncompressed (PNG/JPG RGBA8) textures exceeds this
+    /// threshold in MiB (default `16.0`; set `0.0` to disable).
+    #[serde(default = "default_warn_embedded_uncompressed_mb")]
+    pub warn_embedded_uncompressed_mb: f32,
+}
+
+fn default_warn_embedded_uncompressed_mb() -> f32 {
+    16.0
 }
 
 impl Default for TextureRules {
@@ -217,6 +225,7 @@ impl Default for TextureRules {
             fail_on_missing_maps: false,
             search_roots: Vec::new(),
             prefer_ktx2: false,
+            warn_embedded_uncompressed_mb: default_warn_embedded_uncompressed_mb(),
         }
     }
 }

@@ -40,6 +40,12 @@ meshwatch-cli check assets/ --recursive
 # Grouped batch summary (warnings/failures by rule + worst N offenders + peak metrics)
 meshwatch-cli check assets/ -r --summary --top 5
 
+# Include actionable Blender / KTX2 remediation steps for any warnings or failures
+meshwatch-cli check assets/open_box_issues.glb --fix-plan
+
+# Compare two packs or files (triangle & VRAM deltas, added/removed models, new/fixed failures)
+meshwatch-cli diff old_pack/ new_pack/ --preset .meshwatch.toml --prefer-ktx2 --summary --fail-on-regression
+
 # Pass a full .meshwatch.toml project config (including [[overrides]]) explicitly — works even for packs outside the repo
 meshwatch-cli check /path/to/external-pack -r --preset .meshwatch.toml --summary
 
@@ -100,6 +106,8 @@ max_degenerate_triangles = 40
 max_resolution = 2048
 # Prefer a sibling .ktx2 file when the glTF references .png/.jpg (gives accurate compressed BCn VRAM estimates & GPU loading)
 prefer_ktx2 = true
+# Warn when embedded uncompressed (PNG/JPG) textures inside a .glb exceed this VRAM threshold in MiB (default 16.0; 0 disables)
+warn_embedded_uncompressed_mb = 16.0
 
 [[overrides]]
 glob = "**/assets/hd/models/**"
@@ -124,6 +132,9 @@ require_watertight = false
 ```bash
 # Launch with one or more .glb/.gltf files, optional extra texture search roots, and --prefer-ktx2
 meshwatch --prefer-ktx2 --texture-root assets/hd assets/cube_valid.glb
+
+# Run headless offscreen GPU MCP server (no GUI window; ideal for CI & AI agents)
+meshwatch --headless --mcp-port 7842
 ```
 
 #### Viewer Controls & Features
@@ -138,8 +149,8 @@ meshwatch --prefer-ktx2 --texture-root assets/hd assets/cube_valid.glb
 
 `meshwatch` embeds a local Streamable HTTP MCP server on `http://127.0.0.1:7842/mcp` by default (override with `--mcp-port <PORT>` or `MESHWATCH_MCP_PORT`, or disable with `--no-mcp`).
 
-- **Streamable HTTP clients**: connect directly to `http://127.0.0.1:7842/mcp`
-- **Stdio MCP clients**: run `meshwatch-cli mcp` (bridges stdin/stdout JSON-RPC to the running `meshwatch` instance, auto-launching `meshwatch` on demand)
+- **Streamable HTTP clients**: connect directly to `http://127.0.0.1:7842/mcp` (launch with `meshwatch --headless` for windowless offscreen GPU rendering)
+- **Stdio MCP clients**: run `meshwatch-cli mcp` (or `meshwatch-cli mcp --headless` / `MESHWATCH_HEADLESS=1` to auto-launch headless without popping open a window)
 
 ### Available MCP Tools
 - `get_state` — Inspect loaded asset metrics, bounding box, topology, validation report, camera, and view state.
@@ -147,7 +158,9 @@ meshwatch --prefer-ktx2 --texture-root assets/hd assets/cube_valid.glb
 - `set_view` — Switch `render_mode` (`pbr_lit`, `base_color`, `normal`, `metallic`, `roughness`, `emissive`, `ao`, `uvs`, `uv_checker`, `clay`, `backfaces`) and toggle `show_wireframe`, `show_grid`, `show_open_edges`, `show_bounds`, `lighting_preset`, `background_preset`, `turntable`, and `show_inspector`.
 - `set_camera` — Orbit/frame the camera via `preset` (`front`, `back`, `left`, `right`, `top`, `bottom`, `iso`), `yaw_deg`, `pitch_deg`, `distance`, `target`, or `frame`.
 - `set_validation_rules` — Live-update triangle/vertex/material/texture/topology rules or reset to default.
-- `take_screenshot` — Render the live 3D viewport to PNG, returning an MCP `image` block directly to the AI agent and optionally saving to `save_path`. Supports both single-view captures (`include_hud`) and labeled **multi-view contact sheets** in a single call via `render_modes` (e.g. `["pbr_lit", "base_color", "normal", "roughness"]`) and/or `camera_presets` (e.g. `["front", "back", "left", "right"]`).
+- `take_screenshot` — Render the 3D viewport to PNG, returning an MCP `image` block and metadata (including clamping notes if requested dimensions exceed bounds). Supports single views (`include_hud`, `show_grid`, `tight_frame`) and tightly-framed, crisply-labeled **multi-view contact sheets** via `render_modes` and/or `camera_presets`.
+- `inspect_contact_sheet` — One-call visual QA: loads & validates an asset, renders a tightly-framed labeled multi-view contact sheet PNG (defaulting to `pbr_lit`, `normal`, `roughness`, `uv_checker` with grid hidden), and returns the PNG together with metrics, validation report, resolved textures, and an actionable `fix_plan`.
+- `diff_assets` — Compare two `.glb`/`.gltf` files or pack directories and return triangle/vertex/VRAM deltas plus new and fixed failures/warnings.
 
 ## Running Tests
 
