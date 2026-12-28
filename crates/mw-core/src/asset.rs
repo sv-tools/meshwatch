@@ -334,6 +334,14 @@ pub struct AssetMetrics {
     pub joint_count: usize,
 }
 
+/// Records an external texture URI that matched multiple distinct files across candidate search roots.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AmbiguousTexture {
+    pub uri: String,
+    pub selected: PathBuf,
+    pub alternatives: Vec<PathBuf>,
+}
+
 /// Complete loaded asset ready for validation and rendering.
 #[derive(Debug, Clone)]
 pub struct LoadedAsset {
@@ -344,6 +352,8 @@ pub struct LoadedAsset {
     pub textures: Vec<TextureData>,
     /// External texture URIs referenced by the glTF that could not be found or decoded.
     pub missing_textures: Vec<String>,
+    /// External texture URIs that matched more than one distinct file across search roots.
+    pub ambiguous_textures: Vec<AmbiguousTexture>,
     pub metrics: AssetMetrics,
     /// Optional animation clips & skinning data (None for static meshes).
     pub animation: Option<AnimationData>,

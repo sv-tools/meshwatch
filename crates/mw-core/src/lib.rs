@@ -14,13 +14,13 @@ pub use animation::{
     Interpolation, PrimitiveAnimationBinding, SceneNode, SkinData,
 };
 pub use asset::{
-    AssetMetrics, BoundingBox, LoadedAsset, MaterialInfo, MemoryFootprint, MeshPrimitive,
-    PivotMetrics, TextureData, TexturePixelFormat, TextureUsage, TopologyStats, Vertex,
-    format_bytes,
+    AmbiguousTexture, AssetMetrics, BoundingBox, LoadedAsset, MaterialInfo, MemoryFootprint,
+    MeshPrimitive, PivotMetrics, TextureData, TexturePixelFormat, TextureUsage, TopologyStats,
+    Vertex, format_bytes,
 };
 pub use config::{
-    PROJECT_CONFIG_FILENAME, ProjectConfigCache, ResolvedPreset, find_project_config, glob_match,
-    resolve_preset_for_asset, resolve_search_roots,
+    PROJECT_CONFIG_FILENAME, ProjectConfig, ProjectConfigCache, ResolvedPreset,
+    find_project_config, glob_match, resolve_preset_for_asset, resolve_search_roots,
 };
 pub use export::{
     ExportError, ExportFormat, encode_glb_bytes, export_asset, export_glb, export_obj, export_ply,

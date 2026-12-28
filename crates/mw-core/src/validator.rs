@@ -68,6 +68,9 @@ pub fn validate_asset(asset: &LoadedAsset, preset: &ValidationPreset) -> Validat
     checks.push(check_materials(asset, preset));
     checks.push(check_texture_resolution(asset, preset));
     checks.push(check_pbr_maps(asset, preset));
+    if !asset.ambiguous_textures.is_empty() {
+        checks.push(check_ambiguous_textures(asset));
+    }
     checks.push(check_orientation_and_scale(asset, preset));
 
     let overall = checks
@@ -409,6 +412,35 @@ fn check_pbr_maps(asset: &LoadedAsset, preset: &ValidationPreset) -> CheckResult
         status,
         summary,
         detail: Some(detail),
+    }
+}
+
+fn check_ambiguous_textures(asset: &LoadedAsset) -> CheckResult {
+    let count = asset.ambiguous_textures.len();
+    let details: Vec<String> = asset
+        .ambiguous_textures
+        .iter()
+        .map(|a| {
+            let alts: Vec<String> = a
+                .alternatives
+                .iter()
+                .map(|p| p.display().to_string())
+                .collect();
+            format!(
+                "{} -> {} (also found: {})",
+                a.uri,
+                a.selected.display(),
+                alts.join(", ")
+            )
+        })
+        .collect();
+
+    CheckResult {
+        id: "textures.ambiguous".to_string(),
+        label: "Ambiguous Textures".to_string(),
+        status: CheckStatus::Warn,
+        summary: format!("{count} external texture URI(s) matched multiple files"),
+        detail: Some(details.join("; ")),
     }
 }
 

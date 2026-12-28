@@ -1,6 +1,7 @@
 use crate::asset::{LoadedAsset, TextureData, TexturePixelFormat};
 use glam::Vec3;
 use image::{ImageBuffer, ImageFormat, Rgba};
+#[cfg(not(target_arch = "wasm32"))]
 use rayon::prelude::*;
 use serde_json::{Value, json};
 use std::fs::File;
@@ -261,36 +262,44 @@ pub fn encode_glb_bytes(asset: &LoadedAsset) -> Result<Vec<u8>, ExportError> {
         return Err(ExportError::EmptyAsset);
     }
 
-    // Embed all loaded textures as PNG bufferViews (parallelized across cores via rayon)
+    // Embed all loaded textures as PNG bufferViews (parallelized across cores on native via rayon)
     let mut gltf_images = Vec::with_capacity(asset.textures.len());
     let mut gltf_textures = Vec::with_capacity(asset.textures.len());
-    if asset.textures.len() >= 2 {
-        let encoded_pngs: Vec<Vec<u8>> = asset
-            .textures
-            .par_iter()
-            .map(|tex| {
-                let mut buf = Vec::new();
-                encode_texture_png_into(tex, &mut buf)?;
-                Ok(buf)
-            })
-            .collect::<Result<Vec<_>, ExportError>>()?;
-        let total_png_bytes: usize = encoded_pngs.iter().map(|b| b.len() + 4).sum();
-        bin.reserve(total_png_bytes);
-        for (tex, png_bytes) in asset.textures.iter().zip(encoded_pngs) {
-            align_bin(&mut bin);
-            let tex_off = bin.len();
-            bin.extend_from_slice(&png_bytes);
-            let bv = push_view_meta(&mut buffer_views, tex_off, png_bytes.len(), None);
-            let img_idx = gltf_images.len();
-            let mut img_obj = json!({
-                "bufferView": bv,
-                "mimeType": "image/png",
-            });
-            if let Some(name) = &tex.name {
-                img_obj["name"] = json!(name);
+    #[cfg(not(target_arch = "wasm32"))]
+    let use_parallel_png = asset.textures.len() >= 2;
+    #[cfg(target_arch = "wasm32")]
+    let use_parallel_png = false;
+
+    if use_parallel_png {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let encoded_pngs: Vec<Vec<u8>> = asset
+                .textures
+                .par_iter()
+                .map(|tex| {
+                    let mut buf = Vec::new();
+                    encode_texture_png_into(tex, &mut buf)?;
+                    Ok(buf)
+                })
+                .collect::<Result<Vec<_>, ExportError>>()?;
+            let total_png_bytes: usize = encoded_pngs.iter().map(|b| b.len() + 4).sum();
+            bin.reserve(total_png_bytes);
+            for (tex, png_bytes) in asset.textures.iter().zip(encoded_pngs) {
+                align_bin(&mut bin);
+                let tex_off = bin.len();
+                bin.extend_from_slice(&png_bytes);
+                let bv = push_view_meta(&mut buffer_views, tex_off, png_bytes.len(), None);
+                let img_idx = gltf_images.len();
+                let mut img_obj = json!({
+                    "bufferView": bv,
+                    "mimeType": "image/png",
+                });
+                if let Some(name) = &tex.name {
+                    img_obj["name"] = json!(name);
+                }
+                gltf_images.push(img_obj);
+                gltf_textures.push(json!({ "source": img_idx }));
             }
-            gltf_images.push(img_obj);
-            gltf_textures.push(json!({ "source": img_idx }));
         }
     } else {
         for tex in &asset.textures {
@@ -456,6 +465,7 @@ pub fn export_obj(asset: &LoadedAsset, path: impl AsRef<Path>) -> Result<(), Exp
         }
         mtl_out.flush().map_err(map_io)?;
 
+        #[cfg(not(target_arch = "wasm32"))]
         if tex_jobs.len() >= 2 {
             tex_jobs.par_iter().try_for_each(|(tex, dest_path)| {
                 let mut png_bytes = Vec::new();
@@ -468,6 +478,12 @@ pub fn export_obj(asset: &LoadedAsset, path: impl AsRef<Path>) -> Result<(), Exp
                 encode_texture_png_into(tex, &mut png_bytes)?;
                 write_file_bytes(&dest_path, &png_bytes)?;
             }
+        }
+        #[cfg(target_arch = "wasm32")]
+        for (tex, dest_path) in tex_jobs {
+            let mut png_bytes = Vec::new();
+            encode_texture_png_into(tex, &mut png_bytes)?;
+            write_file_bytes(&dest_path, &png_bytes)?;
         }
     }
 

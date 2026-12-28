@@ -1,0 +1,79 @@
+name: Deploy Web Demo (GitHub Pages)
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "crates/mw-core/**"
+      - "crates/mw-web/**"
+      - "crates/mw-app/assets/app_icon_256.png"
+      - "assets/cube_valid.glb"
+      - "assets/open_box_issues.glb"
+      - "scripts/build-wasm-demo.sh"
+      - ".github/workflows/pages.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: pages
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build:
+    name: Build WASM Web App
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Setup Rust toolchain (wasm32)
+        uses: actions-rust-lang/setup-rust-toolchain@3f76200202540b8520e0c156f4476e06c333d410 # v2.0.2
+        with:
+          toolchain: stable
+          target: wasm32-unknown-unknown
+
+      - name: Install wasm-bindgen-cli & binaryen (wasm-opt)
+        run: |
+          WBG_VER=$(awk '/^name = "wasm-bindgen"$/{getline; gsub(/"/, "", $3); print $3; exit}' Cargo.lock)
+          echo "Detected wasm-bindgen version from Cargo.lock: ${WBG_VER}"
+          URL="https://github.com/wasm-bindgen/wasm-bindgen/releases/download/${WBG_VER}/wasm-bindgen-${WBG_VER}-x86_64-unknown-linux-musl.tar.gz"
+          mkdir -p "$HOME/.local/bin"
+          if curl -fsSL "$URL" | tar -xz --strip-components=1 -C "$HOME/.local/bin" --wildcards '*/wasm-bindgen'; then
+            echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+          else
+            cargo install --locked wasm-bindgen-cli --version "${WBG_VER}"
+          fi
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq binaryen
+
+      - name: Build static web demo site
+        run: ./scripts/build-wasm-demo.sh target/wasm-site
+
+      - name: Configure GitHub Pages
+        uses: actions/configure-pages@983d7736d9b0ae728b81ab479565c72886d7745b # v5
+
+      - name: Upload Pages artifact
+        uses: actions/upload-pages-artifact@56afc609e74202658d3ffba0e8f6dda462b719fa # v3
+        with:
+          path: target/wasm-site
+
+  deploy:
+    name: Deploy to GitHub Pages
+    needs: build
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - name: Deploy to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@d6db90164ac5ed86f2b6aed7e0febac5b3c0c03e # v4

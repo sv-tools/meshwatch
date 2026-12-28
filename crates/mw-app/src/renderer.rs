@@ -1319,9 +1319,10 @@ impl Renderer {
         Ok(())
     }
 
-    /// Renders the current viewport (optionally including an egui HUD or report card) offscreen and encodes PNG bytes.
+    /// Renders the current viewport (optionally including an egui HUD or overlay) offscreen
+    /// and returns tightly packed RGBA8 pixels (`width * height * 4` bytes).
     #[allow(clippy::too_many_arguments)]
-    pub fn capture_png(
+    pub fn capture_rgba(
         &mut self,
         layout: SceneLayout,
         width: u32,
@@ -1329,7 +1330,7 @@ impl Renderer {
         camera: &OrbitCamera,
         settings: ViewSettings,
         egui_frame: Option<(&egui::Context, egui::FullOutput, f32)>,
-    ) -> Result<Vec<u8>, String> {
+    ) -> Result<(u32, u32, Vec<u8>), String> {
         let width = width.clamp(64, 3840);
         let height = height.clamp(64, 2160);
 
@@ -1477,7 +1478,23 @@ impl Renderer {
         drop(mapped);
         readback_buffer.unmap();
 
-        encode_rgba_png(width, height, &rgba)
+        Ok((width, height, rgba))
+    }
+
+    /// Renders the current viewport (optionally including an egui HUD or report card) offscreen and encodes PNG bytes.
+    #[allow(clippy::too_many_arguments)]
+    pub fn capture_png(
+        &mut self,
+        layout: SceneLayout,
+        width: u32,
+        height: u32,
+        camera: &OrbitCamera,
+        settings: ViewSettings,
+        egui_frame: Option<(&egui::Context, egui::FullOutput, f32)>,
+    ) -> Result<Vec<u8>, String> {
+        let (w, h, rgba) =
+            self.capture_rgba(layout, width, height, camera, settings, egui_frame)?;
+        encode_rgba_png(w, h, &rgba)
     }
 
     fn write_frame_uniforms(&self, camera: &OrbitCamera, settings: ViewSettings, aspect: f32) {
@@ -1699,7 +1716,7 @@ impl Renderer {
     }
 }
 
-fn encode_rgba_png(width: u32, height: u32, rgba: &[u8]) -> Result<Vec<u8>, String> {
+pub(crate) fn encode_rgba_png(width: u32, height: u32, rgba: &[u8]) -> Result<Vec<u8>, String> {
     let mut out = Vec::new();
     {
         let mut encoder = png::Encoder::new(&mut out, width, height);

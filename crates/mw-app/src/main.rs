@@ -21,6 +21,7 @@ use crate::mcp::{
 use crate::recent::RecentFiles;
 use crate::renderer::{
     BackgroundPreset, LightingPreset, RenderMode, Renderer, SceneLayout, ViewSettings,
+    encode_rgba_png,
 };
 use crate::report_card::{
     CARD_HEIGHT_PX, CARD_PPP, CARD_WIDTH_PX, card_scene_viewport_px, draw_report_card_ui,
@@ -63,6 +64,7 @@ struct AssetTab {
 struct App {
     initial_paths: Vec<PathBuf>,
     extra_texture_roots: Vec<PathBuf>,
+    cli_prefer_ktx2: bool,
     event_proxy: EventLoopProxy<AppEvent>,
     window: Option<Arc<Window>>,
     renderer: Option<Renderer>,
@@ -98,6 +100,7 @@ impl App {
     fn new(
         initial_paths: Vec<PathBuf>,
         extra_texture_roots: Vec<PathBuf>,
+        cli_prefer_ktx2: bool,
         mcp_port: Option<u16>,
         event_proxy: EventLoopProxy<AppEvent>,
     ) -> Self {
@@ -115,6 +118,7 @@ impl App {
         Self {
             initial_paths,
             extra_texture_roots,
+            cli_prefer_ktx2,
             event_proxy,
             window: None,
             renderer: None,
@@ -268,6 +272,7 @@ impl App {
 
         let proxy = self.event_proxy.clone();
         let cli_texture_roots = self.extra_texture_roots.clone();
+        let cli_prefer_ktx2 = self.cli_prefer_ktx2;
         let _ = std::thread::Builder::new()
             .name("meshwatch-loader".to_string())
             .spawn(move || {
@@ -293,7 +298,9 @@ impl App {
                         texture_roots.push(root);
                     }
                 }
-                let load_opts = LoadOptions::with_texture_roots(texture_roots);
+                let load_opts = LoadOptions::with_texture_roots(texture_roots).with_prefer_ktx2(
+                    cli_prefer_ktx2 || resolved_preset.preset.textures.prefer_ktx2,
+                );
 
                 let result = match load_asset_with_options(&path, load_opts) {
                     Ok(asset) => {
@@ -479,6 +486,7 @@ impl App {
         path: &Path,
         frame_camera: bool,
         call_texture_roots: &[PathBuf],
+        call_prefer_ktx2: Option<bool>,
     ) -> Result<u64, String> {
         let canonical = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
         let resolved = self.resolve_tab_preset(&canonical);
@@ -492,7 +500,10 @@ impl App {
                 texture_roots.push(root.clone());
             }
         }
-        let load_opts = LoadOptions::with_texture_roots(texture_roots);
+        let prefer_ktx2 = call_prefer_ktx2
+            .unwrap_or(self.cli_prefer_ktx2 || resolved.preset.textures.prefer_ktx2);
+        let load_opts =
+            LoadOptions::with_texture_roots(texture_roots).with_prefer_ktx2(prefer_ktx2);
         match load_asset_with_options(path, load_opts) {
             Ok(loaded) => {
                 let report = validate_asset(&loaded, &resolved.preset);
@@ -812,6 +823,7 @@ impl App {
                     "source_path": tex.source_path,
                 })).collect::<Vec<_>>(),
                 "missing_textures": a.missing_textures,
+                "ambiguous_textures": a.ambiguous_textures,
             })
         });
 
@@ -876,8 +888,9 @@ impl App {
                 path,
                 frame_camera,
                 texture_roots,
+                prefer_ktx2,
             } => {
-                self.load_path(&path, frame_camera, &texture_roots)?;
+                self.load_path(&path, frame_camera, &texture_roots, prefer_ktx2)?;
                 Ok(McpToolOutput::Json(self.state_json()))
             }
             McpCommand::AttachTexture {
@@ -1082,8 +1095,22 @@ impl App {
                 width,
                 height,
                 include_hud,
+                render_modes,
+                camera_presets,
                 save_path,
-            } => self.capture_screenshot(width, height, include_hud, save_path),
+            } => {
+                if !render_modes.is_empty() || !camera_presets.is_empty() {
+                    self.capture_multi_view_screenshot(
+                        width,
+                        height,
+                        &render_modes,
+                        &camera_presets,
+                        save_path,
+                    )
+                } else {
+                    self.capture_screenshot(width, height, include_hud, save_path)
+                }
+            }
         }
     }
 
@@ -1215,6 +1242,198 @@ impl App {
             "bytes": png_bytes.len(),
             "include_hud": include_hud,
             "render_mode": settings_copy.render_mode.as_id(),
+            "asset": active_name,
+            "active_tab_id": active_id,
+            "open_tabs": self.tabs.len(),
+            "saved_path": save_path,
+        });
+
+        Ok(McpToolOutput::Screenshot { png_bytes, summary })
+    }
+
+    fn capture_multi_view_screenshot(
+        &mut self,
+        tile_width: Option<u32>,
+        tile_height: Option<u32>,
+        render_mode_ids: &[String],
+        camera_preset_ids: &[String],
+        save_path: Option<PathBuf>,
+    ) -> Result<McpToolOutput, String> {
+        const MAX_TILES: usize = 16;
+
+        let base_settings = self.active_settings();
+        let base_camera = self.active_camera().clone();
+        let active_id = self.active_tab_id;
+        let active_name = self.active_tab().map(|t| t.asset.name.clone());
+
+        let modes: Vec<RenderMode> = if render_mode_ids.is_empty() {
+            vec![base_settings.render_mode]
+        } else {
+            render_mode_ids
+                .iter()
+                .map(|id| RenderMode::from_id(id))
+                .collect::<Result<Vec<_>, _>>()?
+        };
+
+        let cam_specs: Vec<(Option<String>, OrbitCamera)> = if camera_preset_ids.is_empty() {
+            vec![(None, base_camera.clone())]
+        } else {
+            let mut out = Vec::with_capacity(camera_preset_ids.len());
+            for preset_id in camera_preset_ids {
+                let mut cam = base_camera.clone();
+                cam.apply_preset(preset_id)?;
+                out.push((Some(preset_id.to_ascii_lowercase()), cam));
+            }
+            out
+        };
+
+        let tile_count = modes.len() * cam_specs.len();
+        if tile_count > MAX_TILES {
+            return Err(format!(
+                "contact sheet requests {tile_count} tiles ({} camera presets x {} render modes); maximum is {MAX_TILES}",
+                cam_specs.len(),
+                modes.len()
+            ));
+        }
+
+        let tile_w = tile_width.unwrap_or(640).clamp(128, 1920);
+        let tile_h = tile_height.unwrap_or(480).clamp(128, 1080);
+
+        let (cols, rows) = if !render_mode_ids.is_empty() && !camera_preset_ids.is_empty() {
+            (modes.len(), cam_specs.len())
+        } else if tile_count <= 4 {
+            (tile_count, 1)
+        } else {
+            let c = (tile_count as f32).sqrt().ceil() as usize;
+            (c, tile_count.div_ceil(c))
+        };
+
+        let gap = 6u32;
+        let canvas_w = (cols as u32) * tile_w + ((cols as u32) + 1) * gap;
+        let canvas_h = (rows as u32) * tile_h + ((rows as u32) + 1) * gap;
+        let mut canvas = vec![0u8; (canvas_w as usize) * (canvas_h as usize) * 4];
+        for px in canvas.as_chunks_mut::<4>().0 {
+            *px = [15, 18, 24, 255];
+        }
+
+        let shot_ppp = 1.0_f32;
+        let tile_rect =
+            egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(tile_w as f32, tile_h as f32));
+
+        let mut tile_meta = Vec::with_capacity(tile_count);
+        let layout = SceneLayout::Single {
+            tab_id: active_id,
+            viewport: None,
+        };
+
+        let mut tile_idx = 0usize;
+        for (cam_name, cam) in &cam_specs {
+            for &mode in &modes {
+                let label = match cam_name {
+                    Some(c) if !render_mode_ids.is_empty() => {
+                        format!("{} · {}", capitalize_label(c), mode.label())
+                    }
+                    Some(c) => capitalize_label(c),
+                    None => mode.label().to_string(),
+                };
+
+                let mut raw_input = egui::RawInput {
+                    screen_rect: Some(tile_rect),
+                    ..Default::default()
+                };
+                raw_input
+                    .viewports
+                    .entry(egui::ViewportId::ROOT)
+                    .or_default()
+                    .native_pixels_per_point = Some(shot_ppp);
+
+                let egui_out = self.egui_ctx.run_ui(raw_input, |ui| {
+                    egui::Area::new(egui::Id::unique("contact_sheet_tile_label"))
+                        .fixed_pos(egui::pos2(10.0, 10.0))
+                        .interactable(false)
+                        .show(ui.ctx(), |ui| {
+                            egui::Frame::NONE
+                                .fill(egui::Color32::from_rgba_unmultiplied(12, 15, 22, 215))
+                                .stroke(egui::Stroke::new(
+                                    1.0,
+                                    egui::Color32::from_rgba_unmultiplied(255, 255, 255, 38),
+                                ))
+                                .corner_radius(egui::CornerRadius::same(6))
+                                .inner_margin(egui::Margin::symmetric(10, 5))
+                                .show(ui, |ui| {
+                                    ui.label(
+                                        egui::RichText::new(&label)
+                                            .size(14.0)
+                                            .strong()
+                                            .color(egui::Color32::from_rgb(238, 242, 248)),
+                                    );
+                                });
+                        });
+                });
+
+                let mut tile_settings = base_settings;
+                tile_settings.render_mode = mode;
+
+                let Some(renderer) = self.renderer.as_mut() else {
+                    return Err("renderer is not initialized yet".to_string());
+                };
+                let (w, h, rgba) = renderer.capture_rgba(
+                    layout,
+                    tile_w,
+                    tile_h,
+                    cam,
+                    tile_settings,
+                    Some((&self.egui_ctx, egui_out, shot_ppp)),
+                )?;
+
+                let col = tile_idx % cols;
+                let row = tile_idx / cols;
+                let dst_x = gap + (col as u32) * (tile_w + gap);
+                let dst_y = gap + (row as u32) * (tile_h + gap);
+                let src_row_bytes = (w as usize) * 4;
+                let canvas_row_bytes = (canvas_w as usize) * 4;
+                for y in 0..(h as usize) {
+                    let src_start = y * src_row_bytes;
+                    let dst_start =
+                        ((dst_y as usize) + y) * canvas_row_bytes + (dst_x as usize) * 4;
+                    canvas[dst_start..dst_start + src_row_bytes]
+                        .copy_from_slice(&rgba[src_start..src_start + src_row_bytes]);
+                }
+
+                tile_meta.push(json!({
+                    "index": tile_idx,
+                    "row": row,
+                    "col": col,
+                    "label": label,
+                    "render_mode": mode.as_id(),
+                    "camera_preset": cam_name,
+                }));
+                tile_idx += 1;
+            }
+        }
+
+        let png_bytes = encode_rgba_png(canvas_w, canvas_h, &canvas)?;
+
+        if let Some(path) = &save_path {
+            if let Some(parent) = path.parent()
+                && !parent.as_os_str().is_empty()
+            {
+                std::fs::create_dir_all(parent)
+                    .map_err(|e| format!("failed to create directory {}: {e}", parent.display()))?;
+            }
+            std::fs::write(path, &png_bytes)
+                .map_err(|e| format!("failed to write screenshot {}: {e}", path.display()))?;
+        }
+
+        let summary = json!({
+            "width": canvas_w,
+            "height": canvas_h,
+            "tile_width": tile_w,
+            "tile_height": tile_h,
+            "cols": cols,
+            "rows": rows,
+            "tiles": tile_meta,
+            "bytes": png_bytes.len(),
             "asset": active_name,
             "active_tab_id": active_id,
             "open_tabs": self.tabs.len(),
@@ -1852,7 +2071,16 @@ impl ApplicationHandler<AppEvent> for App {
 struct LaunchArgs {
     initial_paths: Vec<PathBuf>,
     texture_roots: Vec<PathBuf>,
+    prefer_ktx2: bool,
     mcp_port: Option<u16>,
+}
+
+fn capitalize_label(s: &str) -> String {
+    let mut chars = s.chars();
+    match chars.next() {
+        Some(first) => first.to_uppercase().collect::<String>() + chars.as_str(),
+        None => String::new(),
+    }
 }
 
 fn is_image_path(path: &Path) -> bool {
@@ -1869,6 +2097,7 @@ fn is_image_path(path: &Path) -> bool {
 fn parse_launch_args() -> LaunchArgs {
     let mut initial_paths = Vec::new();
     let mut texture_roots = Vec::new();
+    let mut prefer_ktx2 = false;
     let mut mcp_port = std::env::var("MESHWATCH_MCP_PORT")
         .ok()
         .and_then(|s| s.parse::<u16>().ok())
@@ -1878,6 +2107,8 @@ fn parse_launch_args() -> LaunchArgs {
     while let Some(arg) = args.next() {
         if arg == "--no-mcp" {
             mcp_port = None;
+        } else if arg == "--prefer-ktx2" {
+            prefer_ktx2 = true;
         } else if arg == "--mcp-port" {
             if let Some(val) = args.next()
                 && let Ok(p) = val.parse::<u16>()
@@ -1902,6 +2133,7 @@ fn parse_launch_args() -> LaunchArgs {
     LaunchArgs {
         initial_paths,
         texture_roots,
+        prefer_ktx2,
         mcp_port,
     }
 }
@@ -1932,6 +2164,7 @@ fn main() {
     let mut app = App::new(
         args.initial_paths,
         args.texture_roots,
+        args.prefer_ktx2,
         active_port,
         event_loop.create_proxy(),
     );

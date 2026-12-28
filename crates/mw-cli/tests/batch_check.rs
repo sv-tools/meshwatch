@@ -212,3 +212,107 @@ require_metallic_roughness = false
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+#[test]
+fn preset_accepts_project_config_with_overrides_outside_dir_and_summary_reports_rules_and_peaks() {
+    let tmp = std::env::temp_dir().join("meshwatch_cli_preset_summary_test");
+    let cfg_dir = tmp.join("repo");
+    let pack_dir = tmp.join("external_pack/assets/hd/models/species");
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(&cfg_dir).unwrap();
+    std::fs::create_dir_all(&pack_dir).unwrap();
+
+    let valid = workspace_root().join("assets/cube_valid.glb");
+    let open_box = workspace_root().join("assets/open_box_issues.glb");
+    std::fs::copy(&valid, pack_dir.join("ok.glb")).unwrap();
+    std::fs::copy(&open_box, pack_dir.join("bad_one.glb")).unwrap();
+    std::fs::copy(&open_box, pack_dir.join("bad_two.glb")).unwrap();
+
+    let cfg_path = cfg_dir.join(".meshwatch.toml");
+    std::fs::write(
+        &cfg_path,
+        r#"
+name = "External Base"
+
+[[overrides]]
+glob = "**/assets/hd/models/species/**"
+name = "Species Override"
+[overrides.geometry]
+max_triangles = 100
+"#,
+    )
+    .unwrap();
+
+    // --preset accepts full .meshwatch.toml with [[overrides]] on external pack, and --summary prints grouped rules + peaks
+    let out_sum = Command::new(cli_bin())
+        .args([
+            "check",
+            tmp.join("external_pack").to_str().unwrap(),
+            "-r",
+            "--preset",
+            cfg_path.to_str().unwrap(),
+            "--summary",
+            "--top",
+            "1",
+        ])
+        .output()
+        .expect("run check --preset .meshwatch.toml --summary");
+    assert_eq!(out_sum.status.code(), Some(1));
+    let stdout = String::from_utf8_lossy(&out_sum.stdout);
+    assert!(
+        stdout.contains("meshwatch batch summary"),
+        "stdout={stdout}"
+    );
+    assert!(stdout.contains("Issues by Rule:"), "stdout={stdout}");
+    assert!(
+        stdout.contains("topology.watertight: 2 models"),
+        "stdout={stdout}"
+    );
+    assert!(stdout.contains("... and 1 more"), "stdout={stdout}");
+    assert!(stdout.contains("Peak Metrics"), "stdout={stdout}");
+
+    // --config alias + --json emits unified summary.by_rule, summary.peaks, and per-asset textures array
+    let out_json = Command::new(cli_bin())
+        .args([
+            "check",
+            tmp.join("external_pack").to_str().unwrap(),
+            "-r",
+            "--config",
+            cfg_path.to_str().unwrap(),
+            "--json",
+            "--top",
+            "2",
+        ])
+        .output()
+        .expect("run check --config --json");
+    assert_eq!(out_json.status.code(), Some(1));
+    let parsed: serde_json::Value = serde_json::from_slice(&out_json.stdout).expect("parse json");
+    assert_eq!(parsed["total"], 3);
+    assert_eq!(parsed["passed"], 1);
+    assert_eq!(parsed["failed"], 2);
+    let results = parsed["results"].as_array().unwrap();
+    assert!(results.iter().all(|r| r["preset"] == "Species Override"
+        && r["matched_override"] == "**/assets/hd/models/species/**"
+        && r["textures"].is_array()));
+    let by_rule = parsed["summary"]["by_rule"].as_array().unwrap();
+    let wt_rule = by_rule
+        .iter()
+        .find(|g| g["rule"] == "topology.watertight")
+        .expect("watertight group in summary");
+    assert_eq!(wt_rule["count"], 2);
+    assert_eq!(wt_rule["worst"].as_array().unwrap().len(), 2);
+    assert!(
+        parsed["summary"]["peaks"]["triangles"]["value"]
+            .as_u64()
+            .unwrap()
+            >= 10
+    );
+    assert!(
+        parsed["summary"]["peaks"]["vram_bytes"]["value"]
+            .as_u64()
+            .unwrap()
+            > 0
+    );
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}

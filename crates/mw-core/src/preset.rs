@@ -201,6 +201,10 @@ pub struct TextureRules {
     /// Extra directories (relative to `.meshwatch.toml`, glob wildcards supported) searched for external texture URIs.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub search_roots: Vec<String>,
+    /// When `true`, prefer a sibling `.ktx2` file of the same stem when a glTF references `.png`/`.jpg`
+    /// (for accurate compressed BCn VRAM estimation and native GPU loading).
+    #[serde(default)]
+    pub prefer_ktx2: bool,
 }
 
 impl Default for TextureRules {
@@ -212,6 +216,7 @@ impl Default for TextureRules {
             require_metallic_roughness: true,
             fail_on_missing_maps: false,
             search_roots: Vec::new(),
+            prefer_ktx2: false,
         }
     }
 }

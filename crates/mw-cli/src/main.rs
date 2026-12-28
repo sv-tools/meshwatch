@@ -1,9 +1,11 @@
 use clap::{Parser, Subcommand};
 use mw_core::{
-    CheckStatus, LoadOptions, ProjectConfigCache, ResolvedPreset, ValidationPreset, export_asset,
-    format_bytes, load_asset_with_options, resolve_preset_for_asset, validate_asset,
+    CheckStatus, LoadOptions, LoadedAsset, ProjectConfig, ProjectConfigCache, ResolvedPreset,
+    ValidationPreset, ValidationReport, export_asset, format_bytes, load_asset_with_options,
+    resolve_preset_for_asset, validate_asset,
 };
 use rayon::prelude::*;
+use std::collections::BTreeMap;
 use std::io::{self, BufRead, BufReader, IsTerminal, Read, Write};
 use std::net::TcpStream;
 use std::path::{Path, PathBuf};
@@ -35,8 +37,8 @@ enum Command {
         #[arg(short = 'r', long)]
         recursive: bool,
 
-        /// Optional validation preset file (.toml or .json)
-        #[arg(long)]
+        /// Optional validation preset or project config file (.toml with optional [[overrides]], or .json)
+        #[arg(long, visible_alias = "config")]
         preset: Option<PathBuf>,
 
         /// Override maximum triangle budget
@@ -67,6 +69,10 @@ enum Command {
         #[arg(long = "texture-root")]
         texture_roots: Vec<PathBuf>,
 
+        /// Prefer a sibling .ktx2 texture when glTF references .png/.jpg (for compressed VRAM estimates)
+        #[arg(long)]
+        prefer_ktx2: bool,
+
         /// Allow open boundary edges without failing or warning
         #[arg(long)]
         allow_open_edges: bool,
@@ -83,6 +89,14 @@ enum Command {
         #[arg(long)]
         strict: bool,
 
+        /// Show a grouped summary of warnings/failures by rule plus peak metrics across all checked models
+        #[arg(long)]
+        summary: bool,
+
+        /// Maximum worst offenders listed per rule in --summary output (and JSON summary)
+        #[arg(long, default_value_t = 5)]
+        top: usize,
+
         /// Emit machine-readable JSON output (unified schema for single or batch checks)
         #[arg(long)]
         json: bool,
@@ -93,9 +107,17 @@ enum Command {
         /// Path to the .glb or .gltf asset
         path: PathBuf,
 
+        /// Optional validation preset or project config file (.toml with optional [[overrides]], or .json)
+        #[arg(long, visible_alias = "config")]
+        preset: Option<PathBuf>,
+
         /// Extra root directory searched for external texture URIs (repeatable)
         #[arg(long = "texture-root")]
         texture_roots: Vec<PathBuf>,
+
+        /// Prefer a sibling .ktx2 texture when glTF references .png/.jpg
+        #[arg(long)]
+        prefer_ktx2: bool,
 
         /// Emit machine-readable JSON output
         #[arg(long)]
@@ -121,9 +143,17 @@ enum Command {
         /// Destination file path (.glb, .obj, .stl, or .ply)
         output: PathBuf,
 
+        /// Optional validation preset or project config file (.toml with optional [[overrides]], or .json)
+        #[arg(long, visible_alias = "config")]
+        preset: Option<PathBuf>,
+
         /// Extra root directory searched for external texture URIs (repeatable)
         #[arg(long = "texture-root")]
         texture_roots: Vec<PathBuf>,
+
+        /// Prefer a sibling .ktx2 texture when glTF references .png/.jpg
+        #[arg(long)]
+        prefer_ktx2: bool,
     },
 
     /// Display application info, author bio, repository, and website links
@@ -149,10 +179,13 @@ fn main() -> ExitCode {
             max_materials,
             max_texture_res,
             texture_roots,
+            prefer_ktx2,
             allow_open_edges,
             max_non_manifold_edges,
             max_degenerate_triangles,
             strict,
+            summary,
+            top,
             json,
         } => {
             let overrides = CliRuleOverrides {
@@ -162,6 +195,7 @@ fn main() -> ExitCode {
                 warn_vertices,
                 max_materials,
                 max_texture_res,
+                prefer_ktx2,
                 allow_open_edges,
                 max_non_manifold_edges,
                 max_degenerate_triangles,
@@ -173,14 +207,18 @@ fn main() -> ExitCode {
                 overrides,
                 &texture_roots,
                 strict,
+                summary,
+                top,
                 json,
             )
         }
         Command::Inspect {
             path,
+            preset,
             texture_roots,
+            prefer_ktx2,
             json,
-        } => run_inspect(path, &texture_roots, json),
+        } => run_inspect(path, preset, &texture_roots, prefer_ktx2, json),
         Command::Mcp { host, port } => {
             let resolved_port = port
                 .or_else(|| {
@@ -194,8 +232,10 @@ fn main() -> ExitCode {
         Command::Convert {
             input,
             output,
+            preset,
             texture_roots,
-        } => run_convert(input, output, &texture_roots),
+            prefer_ktx2,
+        } => run_convert(input, output, preset, &texture_roots, prefer_ktx2),
         Command::About { json } => run_about(json),
     }
 }
@@ -208,6 +248,7 @@ struct CliRuleOverrides {
     warn_vertices: Option<usize>,
     max_materials: Option<usize>,
     max_texture_res: Option<u32>,
+    prefer_ktx2: bool,
     allow_open_edges: bool,
     max_non_manifold_edges: Option<usize>,
     max_degenerate_triangles: Option<usize>,
@@ -242,6 +283,9 @@ impl CliRuleOverrides {
         if let Some(max_res) = self.max_texture_res {
             preset.textures.max_resolution = max_res;
         }
+        if self.prefer_ktx2 {
+            preset.textures.prefer_ktx2 = true;
+        }
         if self.allow_open_edges {
             preset.topology.require_watertight = false;
             preset.topology.open_edges_severity = None;
@@ -267,15 +311,11 @@ fn collect_texture_roots(resolved: &ResolvedPreset, cli_roots: &[PathBuf]) -> Ve
 
 fn resolve_effective_preset(
     asset_path: &Path,
-    explicit_preset: Option<&ValidationPreset>,
+    explicit_config: Option<&ProjectConfig>,
     overrides: CliRuleOverrides,
 ) -> Result<ResolvedPreset, String> {
-    let mut resolved = match explicit_preset {
-        Some(p) => ResolvedPreset {
-            preset: p.clone(),
-            source_path: None,
-            matched_overrides: Vec::new(),
-        },
+    let mut resolved = match explicit_config {
+        Some(cfg) => cfg.resolve_for_asset(asset_path),
         None => resolve_preset_for_asset(asset_path).map_err(|err| {
             format!(
                 "failed to load .meshwatch.toml for {}: {err}",
@@ -287,6 +327,26 @@ fn resolve_effective_preset(
     Ok(resolved)
 }
 
+fn textures_to_json(asset: &LoadedAsset) -> Vec<serde_json::Value> {
+    asset
+        .textures
+        .iter()
+        .map(|t| {
+            serde_json::json!({
+                "index": t.index,
+                "name": t.name,
+                "width": t.width,
+                "height": t.height,
+                "format": t.format.label(),
+                "usages": t.usages,
+                "is_external": t.is_external,
+                "source_path": t.source_path,
+            })
+        })
+        .collect()
+}
+
+#[allow(clippy::too_many_arguments)]
 fn run_check(
     paths: Vec<PathBuf>,
     recursive: bool,
@@ -294,10 +354,12 @@ fn run_check(
     overrides: CliRuleOverrides,
     cli_texture_roots: &[PathBuf],
     strict: bool,
+    summary_mode: bool,
+    top: usize,
     json: bool,
 ) -> ExitCode {
-    let explicit_preset = match preset_path {
-        Some(p) => match ValidationPreset::from_file(&p) {
+    let explicit_config = match preset_path {
+        Some(p) => match ProjectConfig::from_file(&p) {
             Ok(loaded) => Some(loaded),
             Err(err) => {
                 eprintln!("error: failed to load preset {}: {err}", p.display());
@@ -308,13 +370,14 @@ fn run_check(
     };
 
     let is_batch = paths.len() > 1 || paths.iter().any(|p| p.is_dir());
-    if !is_batch {
+    if !is_batch && !summary_mode {
         return run_check_single(
             &paths[0],
-            explicit_preset.as_ref(),
+            explicit_config.as_ref(),
             overrides,
             cli_texture_roots,
             strict,
+            top,
             json,
         );
     }
@@ -334,23 +397,26 @@ fn run_check(
 
     run_check_batch(
         &files,
-        explicit_preset.as_ref(),
+        explicit_config.as_ref(),
         overrides,
         cli_texture_roots,
         strict,
+        summary_mode,
+        top,
         json,
     )
 }
 
 fn run_check_single(
     path: &Path,
-    explicit_preset: Option<&ValidationPreset>,
+    explicit_config: Option<&ProjectConfig>,
     overrides: CliRuleOverrides,
     cli_texture_roots: &[PathBuf],
     strict: bool,
+    top: usize,
     json: bool,
 ) -> ExitCode {
-    let resolved = match resolve_effective_preset(path, explicit_preset, overrides) {
+    let resolved = match resolve_effective_preset(path, explicit_config, overrides) {
         Ok(r) => r,
         Err(err) => {
             eprintln!("error: {err}");
@@ -359,14 +425,15 @@ fn run_check_single(
     };
 
     let texture_roots = collect_texture_roots(&resolved, cli_texture_roots);
-    let asset =
-        match load_asset_with_options(path, LoadOptions::metadata_only_with_roots(texture_roots)) {
-            Ok(a) => a,
-            Err(err) => {
-                eprintln!("error: failed to load {}: {err}", path.display());
-                return ExitCode::from(2);
-            }
-        };
+    let load_opts = LoadOptions::metadata_only_with_roots(texture_roots)
+        .with_prefer_ktx2(resolved.preset.textures.prefer_ktx2);
+    let asset = match load_asset_with_options(path, load_opts) {
+        Ok(a) => a,
+        Err(err) => {
+            eprintln!("error: failed to load {}: {err}", path.display());
+            return ExitCode::from(2);
+        }
+    };
 
     let report = validate_asset(&asset, &resolved.preset);
 
@@ -377,6 +444,9 @@ fn run_check_single(
             "preset": report.preset_name,
             "status": report.overall,
             "metrics": asset.metrics,
+            "textures": textures_to_json(&asset),
+            "missing_textures": asset.missing_textures,
+            "ambiguous_textures": asset.ambiguous_textures,
             "report": report,
         });
         if let Some(src) = &resolved.source_path {
@@ -385,6 +455,9 @@ fn run_check_single(
         if let Some(ov) = resolved.matched_override() {
             entry["matched_override"] = serde_json::json!(ov);
         }
+        let row =
+            BatchRow::from_loaded(path.to_path_buf(), &asset, &resolved.preset, &report, entry);
+        let summary_data = build_batch_summary(std::slice::from_ref(&row), top);
         let (passed, warned, failed) = match report.overall {
             CheckStatus::Pass => (1usize, 0usize, 0usize),
             CheckStatus::Warn => (0, 1, 0),
@@ -396,7 +469,8 @@ fn run_check_single(
             "passed": passed,
             "warned": warned,
             "failed": failed,
-            "results": [entry],
+            "summary": summary_data.to_json(),
+            "results": [row.json_entry],
         });
         match serde_json::to_string_pretty(&payload) {
             Ok(s) => println!("{s}"),
@@ -513,6 +587,28 @@ fn is_gltf_path(path: &Path) -> bool {
         .is_some_and(|ext| ext.eq_ignore_ascii_case("glb") || ext.eq_ignore_ascii_case("gltf"))
 }
 
+#[derive(Debug, Clone)]
+struct RuleViolation {
+    rule: String,
+    label: String,
+    status: CheckStatus,
+    value: Option<u64>,
+    limit: Option<u64>,
+    summary: String,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct RowMetrics {
+    triangles: usize,
+    vertices: usize,
+    materials: usize,
+    max_texture_dim: u32,
+    open_edges: usize,
+    non_manifold_edges: usize,
+    degenerate_triangles: usize,
+    vram_bytes: u64,
+}
+
 struct BatchRow {
     path: PathBuf,
     display_name: String,
@@ -520,16 +616,440 @@ struct BatchRow {
     tris: Option<usize>,
     open_edges: Option<usize>,
     max_tex: Option<(u32, u32)>,
+    metrics: Option<RowMetrics>,
+    violations: Vec<RuleViolation>,
     summary: String,
     json_entry: serde_json::Value,
 }
 
+impl BatchRow {
+    fn from_loaded(
+        path: PathBuf,
+        asset: &LoadedAsset,
+        preset: &ValidationPreset,
+        report: &ValidationReport,
+        json_entry: serde_json::Value,
+    ) -> Self {
+        let display_name = path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .map(str::to_string)
+            .unwrap_or_else(|| asset.name.clone());
+        let m = &asset.metrics;
+        let max_dim = m.max_texture_width.max(m.max_texture_height);
+        let violations = report
+            .checks
+            .iter()
+            .filter(|c| c.status != CheckStatus::Pass)
+            .map(|c| {
+                let (value, limit) = extract_rule_value_and_limit(&c.id, asset, preset);
+                RuleViolation {
+                    rule: c.id.clone(),
+                    label: c.label.clone(),
+                    status: c.status,
+                    value,
+                    limit,
+                    summary: c.summary.clone(),
+                }
+            })
+            .collect();
+        Self {
+            path,
+            display_name,
+            status: report.overall,
+            tris: Some(m.triangle_count),
+            open_edges: Some(m.topology.open_edge_count),
+            max_tex: Some((m.max_texture_width, m.max_texture_height)),
+            metrics: Some(RowMetrics {
+                triangles: m.triangle_count,
+                vertices: m.vertex_count,
+                materials: m.material_count,
+                max_texture_dim: max_dim,
+                open_edges: m.topology.open_edge_count,
+                non_manifold_edges: m.topology.non_manifold_edge_count,
+                degenerate_triangles: m.topology.degenerate_triangle_count,
+                vram_bytes: m.vram.total_vram_bytes,
+            }),
+            violations,
+            summary: summarize_batch_report(report),
+            json_entry,
+        }
+    }
+
+    fn from_error(
+        path: PathBuf,
+        display_name: String,
+        msg: String,
+        json_entry: serde_json::Value,
+    ) -> Self {
+        Self {
+            path,
+            display_name,
+            status: CheckStatus::Fail,
+            tris: None,
+            open_edges: None,
+            max_tex: None,
+            metrics: None,
+            violations: vec![RuleViolation {
+                rule: "asset.load".to_string(),
+                label: "Asset Load".to_string(),
+                status: CheckStatus::Fail,
+                value: None,
+                limit: None,
+                summary: msg.clone(),
+            }],
+            summary: msg,
+            json_entry,
+        }
+    }
+}
+
+fn extract_rule_value_and_limit(
+    rule_id: &str,
+    asset: &LoadedAsset,
+    preset: &ValidationPreset,
+) -> (Option<u64>, Option<u64>) {
+    let m = &asset.metrics;
+    match rule_id {
+        "geometry.triangles" => (
+            Some(m.triangle_count as u64),
+            Some(preset.geometry.max_triangles as u64),
+        ),
+        "geometry.vertices" => (
+            Some(m.vertex_count as u64),
+            preset
+                .geometry
+                .max_vertices
+                .or(preset.geometry.warn_vertices)
+                .map(|v| v as u64),
+        ),
+        "topology.watertight" => {
+            let v = if m.topology.open_edge_count > 0 {
+                m.topology.open_edge_count
+            } else {
+                m.topology.non_manifold_edge_count
+            };
+            (Some(v as u64), Some(0))
+        }
+        "topology.non_manifold" => (
+            Some(m.topology.non_manifold_edge_count as u64),
+            preset.topology.max_non_manifold_edges.map(|v| v as u64),
+        ),
+        "topology.degenerate_triangles" => (
+            Some(m.topology.degenerate_triangle_count as u64),
+            preset.topology.max_degenerate_triangles.map(|v| v as u64),
+        ),
+        "materials.count" => (
+            Some(m.material_count as u64),
+            Some(preset.materials.max_materials as u64),
+        ),
+        "textures.resolution" => (
+            Some(m.max_texture_width.max(m.max_texture_height) as u64),
+            Some(preset.textures.max_resolution as u64),
+        ),
+        "textures.pbr_maps" => (Some(asset.missing_textures.len().max(1) as u64), Some(0)),
+        "textures.ambiguous" => (Some(asset.ambiguous_textures.len() as u64), Some(0)),
+        _ => (None, None),
+    }
+}
+
+#[derive(Debug, Clone)]
+struct PeakRecord {
+    value: u64,
+    asset: String,
+    path: PathBuf,
+}
+
+impl PeakRecord {
+    fn to_json(&self) -> serde_json::Value {
+        serde_json::json!({
+            "value": self.value,
+            "asset": self.asset,
+            "path": self.path,
+        })
+    }
+}
+
+#[derive(Debug, Clone)]
+struct RuleOffender {
+    asset: String,
+    path: PathBuf,
+    value: Option<u64>,
+    limit: Option<u64>,
+    summary: String,
+}
+
+#[derive(Debug, Clone)]
+struct RuleGroupSummary {
+    rule: String,
+    label: String,
+    status: CheckStatus,
+    count: usize,
+    common_limit: Option<u64>,
+    worst: Vec<RuleOffender>,
+}
+
+#[derive(Debug, Clone, Default)]
+struct BatchPeaks {
+    triangles: Option<PeakRecord>,
+    vertices: Option<PeakRecord>,
+    materials: Option<PeakRecord>,
+    max_texture_dim: Option<PeakRecord>,
+    open_edges: Option<PeakRecord>,
+    non_manifold_edges: Option<PeakRecord>,
+    degenerate_triangles: Option<PeakRecord>,
+    vram_bytes: Option<PeakRecord>,
+}
+
+impl BatchPeaks {
+    fn consider(slot: &mut Option<PeakRecord>, value: u64, row: &BatchRow) {
+        if slot.as_ref().is_none_or(|cur| value > cur.value) {
+            *slot = Some(PeakRecord {
+                value,
+                asset: row.display_name.clone(),
+                path: row.path.clone(),
+            });
+        }
+    }
+
+    fn to_json(&self) -> serde_json::Value {
+        serde_json::json!({
+            "triangles": self.triangles.as_ref().map(PeakRecord::to_json),
+            "vertices": self.vertices.as_ref().map(PeakRecord::to_json),
+            "materials": self.materials.as_ref().map(PeakRecord::to_json),
+            "max_texture_dim": self.max_texture_dim.as_ref().map(PeakRecord::to_json),
+            "open_edges": self.open_edges.as_ref().map(PeakRecord::to_json),
+            "non_manifold_edges": self.non_manifold_edges.as_ref().map(PeakRecord::to_json),
+            "degenerate_triangles": self.degenerate_triangles.as_ref().map(PeakRecord::to_json),
+            "vram_bytes": self.vram_bytes.as_ref().map(PeakRecord::to_json),
+        })
+    }
+}
+
+struct BatchSummary {
+    by_rule: Vec<RuleGroupSummary>,
+    peaks: BatchPeaks,
+}
+
+impl BatchSummary {
+    fn to_json(&self) -> serde_json::Value {
+        let by_rule: Vec<serde_json::Value> = self
+            .by_rule
+            .iter()
+            .map(|g| {
+                let worst: Vec<serde_json::Value> = g
+                    .worst
+                    .iter()
+                    .map(|o| {
+                        serde_json::json!({
+                            "asset": o.asset,
+                            "path": o.path,
+                            "value": o.value,
+                            "limit": o.limit,
+                            "summary": o.summary,
+                        })
+                    })
+                    .collect();
+                serde_json::json!({
+                    "rule": g.rule,
+                    "label": g.label,
+                    "status": g.status,
+                    "count": g.count,
+                    "limit": g.common_limit,
+                    "worst": worst,
+                })
+            })
+            .collect();
+        serde_json::json!({
+            "by_rule": by_rule,
+            "peaks": self.peaks.to_json(),
+        })
+    }
+}
+
+fn build_batch_summary(rows: &[BatchRow], top: usize) -> BatchSummary {
+    let mut peaks = BatchPeaks::default();
+    // Key: (rule_id, status) so FAIL and WARN for the same rule stay clearly separated.
+    let mut grouped: BTreeMap<(String, CheckStatus), (String, Vec<RuleOffender>)> = BTreeMap::new();
+
+    for row in rows {
+        if let Some(m) = row.metrics {
+            BatchPeaks::consider(&mut peaks.triangles, m.triangles as u64, row);
+            BatchPeaks::consider(&mut peaks.vertices, m.vertices as u64, row);
+            BatchPeaks::consider(&mut peaks.materials, m.materials as u64, row);
+            BatchPeaks::consider(&mut peaks.max_texture_dim, m.max_texture_dim as u64, row);
+            BatchPeaks::consider(&mut peaks.open_edges, m.open_edges as u64, row);
+            BatchPeaks::consider(
+                &mut peaks.non_manifold_edges,
+                m.non_manifold_edges as u64,
+                row,
+            );
+            BatchPeaks::consider(
+                &mut peaks.degenerate_triangles,
+                m.degenerate_triangles as u64,
+                row,
+            );
+            BatchPeaks::consider(&mut peaks.vram_bytes, m.vram_bytes, row);
+        }
+
+        for v in &row.violations {
+            let entry = grouped
+                .entry((v.rule.clone(), v.status))
+                .or_insert_with(|| (v.label.clone(), Vec::new()));
+            entry.1.push(RuleOffender {
+                asset: row.display_name.clone(),
+                path: row.path.clone(),
+                value: v.value,
+                limit: v.limit,
+                summary: v.summary.clone(),
+            });
+        }
+    }
+
+    let mut by_rule: Vec<RuleGroupSummary> = grouped
+        .into_iter()
+        .map(|((rule, status), (label, mut offenders))| {
+            let count = offenders.len();
+            let first_limit = offenders.first().and_then(|o| o.limit);
+            let common_limit =
+                first_limit.filter(|&lim| offenders.iter().all(|o| o.limit == Some(lim)));
+            offenders.sort_by(|a, b| {
+                b.value
+                    .cmp(&a.value)
+                    .then_with(|| a.asset.cmp(&b.asset))
+                    .then_with(|| a.path.cmp(&b.path))
+            });
+            if top > 0 && offenders.len() > top {
+                offenders.truncate(top);
+            } else if top == 0 {
+                offenders.clear();
+            }
+            RuleGroupSummary {
+                rule,
+                label,
+                status,
+                count,
+                common_limit,
+                worst: offenders,
+            }
+        })
+        .collect();
+
+    // Sort: FAIL before WARN, then highest count first, then rule ID ascending.
+    by_rule.sort_by(|a, b| {
+        b.status
+            .cmp(&a.status)
+            .then_with(|| b.count.cmp(&a.count))
+            .then_with(|| a.rule.cmp(&b.rule))
+    });
+
+    BatchSummary { by_rule, peaks }
+}
+
+fn print_batch_summary(
+    preset_label: &str,
+    total: usize,
+    passed: usize,
+    warned: usize,
+    failed: usize,
+    summary: &BatchSummary,
+    use_color: bool,
+) {
+    println!("meshwatch batch summary — {total} asset(s) (Preset: {preset_label})");
+    println!("Total: {total} asset(s) — {passed} passed, {warned} warned, {failed} failed");
+
+    if summary.by_rule.is_empty() {
+        println!("\nNo warnings or failures across all {total} asset(s).");
+    } else {
+        println!("\nIssues by Rule:");
+        for group in &summary.by_rule {
+            let badge = format_badge(group.status, use_color);
+            let noun = if group.count == 1 { "model" } else { "models" };
+            let limit_suffix = match group.common_limit {
+                Some(lim) if lim > 0 => format!(" (limit {lim})"),
+                _ => String::new(),
+            };
+            println!(
+                "  {badge} {}: {} {noun}{limit_suffix}",
+                group.rule, group.count
+            );
+            for off in &group.worst {
+                let val_str = off
+                    .value
+                    .map(|v| format!("{v:>8}"))
+                    .unwrap_or_else(|| "       -".to_string());
+                let extra = if group.common_limit.is_none() {
+                    if let Some(lim) = off.limit {
+                        format!("  (limit {lim})")
+                    } else {
+                        format!("  ({})", off.summary)
+                    }
+                } else {
+                    String::new()
+                };
+                println!("    {val_str}  {}{extra}", off.asset);
+            }
+            if group.count > group.worst.len() {
+                println!("    ... and {} more", group.count - group.worst.len());
+            }
+        }
+    }
+
+    let p = &summary.peaks;
+    if p.triangles.is_some() {
+        println!("\nPeak Metrics (across {total} asset(s)):");
+        if let Some(r) = &p.triangles {
+            println!("  {:<22} {:>10}  {}", "Triangles:", r.value, r.asset);
+        }
+        if let Some(r) = &p.vertices {
+            println!("  {:<22} {:>10}  {}", "Vertices:", r.value, r.asset);
+        }
+        if let Some(r) = &p.materials {
+            println!("  {:<22} {:>10}  {}", "Materials:", r.value, r.asset);
+        }
+        if let Some(r) = &p.max_texture_dim {
+            let dim = if r.value == 0 {
+                "none".to_string()
+            } else {
+                format!("{} px", r.value)
+            };
+            println!("  {:<22} {:>10}  {}", "Max Texture Dim:", dim, r.asset);
+        }
+        if let Some(r) = &p.open_edges {
+            println!("  {:<22} {:>10}  {}", "Open Edges:", r.value, r.asset);
+        }
+        if let Some(r) = &p.non_manifold_edges {
+            println!(
+                "  {:<22} {:>10}  {}",
+                "Non-Manifold Edges:", r.value, r.asset
+            );
+        }
+        if let Some(r) = &p.degenerate_triangles {
+            println!(
+                "  {:<22} {:>10}  {}",
+                "Degenerate Triangles:", r.value, r.asset
+            );
+        }
+        if let Some(r) = &p.vram_bytes {
+            println!(
+                "  {:<22} {:>10}  {}",
+                "Est. VRAM:",
+                format_bytes(r.value),
+                r.asset
+            );
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn run_check_batch(
     files: &[PathBuf],
-    explicit_preset: Option<&ValidationPreset>,
+    explicit_config: Option<&ProjectConfig>,
     overrides: CliRuleOverrides,
     cli_texture_roots: &[PathBuf],
     strict: bool,
+    summary_mode: bool,
+    top: usize,
     json: bool,
 ) -> ExitCode {
     let mut saw_project_config = false;
@@ -545,15 +1065,11 @@ fn run_check_batch(
                 .map(str::to_string)
                 .unwrap_or_else(|| file.display().to_string());
 
-            let resolved = match explicit_preset {
-                Some(p) => {
-                    let mut preset = p.clone();
-                    overrides.apply(&mut preset);
-                    Ok(ResolvedPreset {
-                        preset,
-                        source_path: None,
-                        matched_overrides: Vec::new(),
-                    })
+            let resolved = match explicit_config {
+                Some(cfg) => {
+                    let mut r = cfg.resolve_for_asset(file);
+                    overrides.apply(&mut r.preset);
+                    Ok(r)
                 }
                 None => config_cache
                     .resolve_for_asset(file)
@@ -590,33 +1106,25 @@ fn run_check_batch(
                         "status": CheckStatus::Fail,
                         "error": err,
                     });
-                    return BatchRow {
-                        path: file.clone(),
-                        display_name,
-                        status: CheckStatus::Fail,
-                        tris: None,
-                        open_edges: None,
-                        max_tex: None,
-                        summary: err,
-                        json_entry,
-                    };
+                    return BatchRow::from_error(file.clone(), display_name, err, json_entry);
                 }
             };
 
             let texture_roots = collect_texture_roots(&resolved, cli_texture_roots);
-            match load_asset_with_options(
-                file,
-                LoadOptions::metadata_only_with_roots(texture_roots),
-            ) {
+            let load_opts = LoadOptions::metadata_only_with_roots(texture_roots)
+                .with_prefer_ktx2(resolved.preset.textures.prefer_ktx2);
+            match load_asset_with_options(file, load_opts) {
                 Ok(asset) => {
                     let report = validate_asset(&asset, &resolved.preset);
-                    let summary = summarize_batch_report(&report);
                     let mut json_entry = serde_json::json!({
                         "asset": asset.name,
                         "path": file,
                         "preset": report.preset_name,
                         "status": report.overall,
                         "metrics": asset.metrics,
+                        "textures": textures_to_json(&asset),
+                        "missing_textures": asset.missing_textures,
+                        "ambiguous_textures": asset.ambiguous_textures,
                         "report": report,
                     });
                     if let Some(src) = &resolved.source_path {
@@ -625,19 +1133,13 @@ fn run_check_batch(
                     if let Some(ov) = resolved.matched_override() {
                         json_entry["matched_override"] = serde_json::json!(ov);
                     }
-                    BatchRow {
-                        path: file.clone(),
-                        display_name,
-                        status: report.overall,
-                        tris: Some(asset.metrics.triangle_count),
-                        open_edges: Some(asset.metrics.topology.open_edge_count),
-                        max_tex: Some((
-                            asset.metrics.max_texture_width,
-                            asset.metrics.max_texture_height,
-                        )),
-                        summary,
+                    BatchRow::from_loaded(
+                        file.clone(),
+                        &asset,
+                        &resolved.preset,
+                        &report,
                         json_entry,
-                    }
+                    )
                 }
                 Err(err) => {
                     let msg = format!("load error: {err}");
@@ -647,16 +1149,7 @@ fn run_check_batch(
                         "status": CheckStatus::Fail,
                         "error": err.to_string(),
                     });
-                    BatchRow {
-                        path: file.clone(),
-                        display_name,
-                        status: CheckStatus::Fail,
-                        tris: None,
-                        open_edges: None,
-                        max_tex: None,
-                        summary: msg,
-                        json_entry,
-                    }
+                    BatchRow::from_error(file.clone(), display_name, msg, json_entry)
                 }
             }
         })
@@ -673,13 +1166,15 @@ fn run_check_batch(
         }
     }
 
-    let preset_label = if let Some(p) = explicit_preset {
-        p.name.clone()
+    let preset_label = if let Some(cfg) = explicit_config {
+        cfg.base_preset().name.clone()
     } else if saw_project_config {
         "auto (.meshwatch.toml)".to_string()
     } else {
         ValidationPreset::default().name
     };
+
+    let summary_data = build_batch_summary(&rows, top);
 
     if json {
         let payload = serde_json::json!({
@@ -688,6 +1183,7 @@ fn run_check_batch(
             "passed": passed,
             "warned": warned,
             "failed": failed,
+            "summary": summary_data.to_json(),
             "results": rows.iter().map(|r| &r.json_entry).collect::<Vec<_>>(),
         });
         match serde_json::to_string_pretty(&payload) {
@@ -697,6 +1193,16 @@ fn run_check_batch(
                 return ExitCode::from(2);
             }
         }
+    } else if summary_mode {
+        print_batch_summary(
+            &preset_label,
+            rows.len(),
+            passed,
+            warned,
+            failed,
+            &summary_data,
+            use_ansi_color(),
+        );
     } else {
         let use_color = use_ansi_color();
         // Disambiguate duplicate filenames by showing parent/name when needed
@@ -814,19 +1320,35 @@ fn summarize_batch_report(report: &mw_core::ValidationReport) -> String {
     }
 }
 
-fn run_inspect(path: PathBuf, cli_texture_roots: &[PathBuf], json: bool) -> ExitCode {
-    let mut texture_roots = resolve_preset_for_asset(&path)
-        .map(|r| r.resolved_texture_roots())
-        .unwrap_or_default();
+fn run_inspect(
+    path: PathBuf,
+    preset_path: Option<PathBuf>,
+    cli_texture_roots: &[PathBuf],
+    cli_prefer_ktx2: bool,
+    json: bool,
+) -> ExitCode {
+    let resolved = match preset_path {
+        Some(p) => match ProjectConfig::from_file(&p) {
+            Ok(cfg) => Ok(cfg.resolve_for_asset(&path)),
+            Err(err) => {
+                eprintln!("error: failed to load preset {}: {err}", p.display());
+                return ExitCode::from(2);
+            }
+        },
+        None => resolve_preset_for_asset(&path).map_err(|e| e.to_string()),
+    };
+    let (mut texture_roots, config_prefer_ktx2) = match resolved {
+        Ok(r) => (r.resolved_texture_roots(), r.preset.textures.prefer_ktx2),
+        Err(_) => (Vec::new(), false),
+    };
     for r in cli_texture_roots {
         if !texture_roots.contains(r) {
             texture_roots.push(r.clone());
         }
     }
-    let asset = match load_asset_with_options(
-        &path,
-        LoadOptions::metadata_only_with_roots(texture_roots),
-    ) {
+    let load_opts = LoadOptions::metadata_only_with_roots(texture_roots)
+        .with_prefer_ktx2(cli_prefer_ktx2 || config_prefer_ktx2);
+    let asset = match load_asset_with_options(&path, load_opts) {
         Ok(a) => a,
         Err(err) => {
             eprintln!("error: failed to load {}: {err}", path.display());
@@ -840,17 +1362,9 @@ fn run_inspect(path: PathBuf, cli_texture_roots: &[PathBuf], json: bool) -> Exit
             "path": path,
             "metrics": asset.metrics,
             "materials": asset.materials,
-            "textures": asset.textures.iter().map(|t| serde_json::json!({
-                "index": t.index,
-                "name": t.name,
-                "width": t.width,
-                "height": t.height,
-                "format": t.format.label(),
-                "usages": t.usages,
-                "is_external": t.is_external,
-                "source_path": t.source_path,
-            })).collect::<Vec<_>>(),
+            "textures": textures_to_json(&asset),
             "missing_textures": asset.missing_textures,
+            "ambiguous_textures": asset.ambiguous_textures,
         });
         match serde_json::to_string_pretty(&payload) {
             Ok(s) => println!("{s}"),
@@ -928,8 +1442,13 @@ fn run_inspect(path: PathBuf, cli_texture_roots: &[PathBuf], json: bool) -> Exit
         } else {
             "embedded"
         };
+        let src_suffix = tex
+            .source_path
+            .as_ref()
+            .map(|p| format!(" -> {}", p.display()))
+            .unwrap_or_default();
         println!(
-            "  - #{} {} ({}x{}, {}, {}) {:?}",
+            "  - #{} {} ({}x{}, {}, {}) {:?}{src_suffix}",
             tex.index,
             tex.name.as_deref().unwrap_or("unnamed"),
             tex.width,
@@ -948,27 +1467,64 @@ fn run_inspect(path: PathBuf, cli_texture_roots: &[PathBuf], json: bool) -> Exit
             println!("  - {uri}");
         }
     }
+    if !asset.ambiguous_textures.is_empty() {
+        println!(
+            "\nAmbiguous External Textures ({}):",
+            asset.ambiguous_textures.len()
+        );
+        for amb in &asset.ambiguous_textures {
+            let alts: Vec<String> = amb
+                .alternatives
+                .iter()
+                .map(|p| p.display().to_string())
+                .collect();
+            println!(
+                "  - '{}' -> {} (also found: {})",
+                amb.uri,
+                amb.selected.display(),
+                alts.join(", ")
+            );
+        }
+    }
 
     ExitCode::SUCCESS
 }
 
-fn run_convert(input: PathBuf, output: PathBuf, cli_texture_roots: &[PathBuf]) -> ExitCode {
-    let mut texture_roots = resolve_preset_for_asset(&input)
-        .map(|r| r.resolved_texture_roots())
-        .unwrap_or_default();
+fn run_convert(
+    input: PathBuf,
+    output: PathBuf,
+    preset_path: Option<PathBuf>,
+    cli_texture_roots: &[PathBuf],
+    cli_prefer_ktx2: bool,
+) -> ExitCode {
+    let resolved = match preset_path {
+        Some(p) => match ProjectConfig::from_file(&p) {
+            Ok(cfg) => Ok(cfg.resolve_for_asset(&input)),
+            Err(err) => {
+                eprintln!("error: failed to load preset {}: {err}", p.display());
+                return ExitCode::from(2);
+            }
+        },
+        None => resolve_preset_for_asset(&input).map_err(|e| e.to_string()),
+    };
+    let (mut texture_roots, config_prefer_ktx2) = match resolved {
+        Ok(r) => (r.resolved_texture_roots(), r.preset.textures.prefer_ktx2),
+        Err(_) => (Vec::new(), false),
+    };
     for r in cli_texture_roots {
         if !texture_roots.contains(r) {
             texture_roots.push(r.clone());
         }
     }
-    let asset =
-        match load_asset_with_options(&input, LoadOptions::with_texture_roots(texture_roots)) {
-            Ok(a) => a,
-            Err(err) => {
-                eprintln!("error: failed to load {}: {err}", input.display());
-                return ExitCode::from(2);
-            }
-        };
+    let load_opts = LoadOptions::with_texture_roots(texture_roots)
+        .with_prefer_ktx2(cli_prefer_ktx2 || config_prefer_ktx2);
+    let asset = match load_asset_with_options(&input, load_opts) {
+        Ok(a) => a,
+        Err(err) => {
+            eprintln!("error: failed to load {}: {err}", input.display());
+            return ExitCode::from(2);
+        }
+    };
     if let Err(err) = export_asset(&asset, &output) {
         eprintln!("error: failed to export {}: {err}", output.display());
         return ExitCode::from(2);
@@ -1195,7 +1751,8 @@ fn fallback_tool_definitions() -> serde_json::Value {
                 "properties": {
                     "path": { "type": "string", "description": "Path to a .glb or .gltf file on disk." },
                     "frame_camera": { "type": "boolean", "description": "Auto-frame the camera around the newly loaded asset (default true)." },
-                    "texture_roots": { "type": "array", "items": { "type": "string" } }
+                    "texture_roots": { "type": "array", "items": { "type": "string" } },
+                    "prefer_ktx2": { "type": "boolean", "description": "Prefer a sibling .ktx2 texture when glTF references .png/.jpg." }
                 },
                 "required": ["path"],
                 "additionalProperties": false
@@ -1300,13 +1857,21 @@ fn fallback_tool_definitions() -> serde_json::Value {
         },
         {
             "name": "take_screenshot",
-            "description": "Render and capture the live 3D viewport (with or without the egui HUD) as a PNG image returned directly to the AI agent, optionally saving it to disk.",
+            "description": "Render and capture the live 3D viewport (single view or labeled multi-view contact sheet via render_modes and/or camera_presets) as a PNG image returned directly to the AI agent, optionally saving it to disk.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "width": { "type": "integer", "minimum": 64, "maximum": 3840 },
                     "height": { "type": "integer", "minimum": 64, "maximum": 2160 },
                     "include_hud": { "type": "boolean" },
+                    "render_modes": {
+                        "type": "array",
+                        "items": { "type": "string", "enum": ["pbr_lit", "base_color", "normal", "metallic", "roughness", "emissive", "ao", "uvs", "uv_checker", "clay", "backfaces"] }
+                    },
+                    "camera_presets": {
+                        "type": "array",
+                        "items": { "type": "string", "enum": ["front", "back", "left", "right", "top", "bottom", "iso"] }
+                    },
                     "save_path": { "type": "string" }
                 },
                 "additionalProperties": false

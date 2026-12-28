@@ -323,3 +323,174 @@ fn texture_search_roots_resolve_external_ktx2_for_metadata_and_gpu_load() {
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+#[test]
+fn prefer_ktx2_lowers_vram_and_ambiguous_texture_roots_emit_warning() {
+    use mw_core::{
+        LoadOptions, ProjectConfig, TexturePixelFormat, ktx2::KTX2_MAGIC, load_asset_with_options,
+    };
+
+    let tmp = std::env::temp_dir().join("meshwatch_prefer_ktx2_and_ambiguous_test");
+    let _ = std::fs::remove_dir_all(&tmp);
+    let pack_dir = tmp.join("external_pack/assets/hd/models/species");
+    let tex_dir = tmp.join("external_pack/assets/hd/textures/species");
+    let extra_root_tex_dir = tmp.join("other_root/textures/species");
+    let config_dir = tmp.join("repo_config");
+    std::fs::create_dir_all(&pack_dir).unwrap();
+    std::fs::create_dir_all(&tex_dir).unwrap();
+    std::fs::create_dir_all(&extra_root_tex_dir).unwrap();
+    std::fs::create_dir_all(&config_dir).unwrap();
+
+    // Write a valid 16x16 RGBA PNG (uncompressed VRAM ~1365 bytes with mips)
+    let mut png_bytes = Vec::new();
+    let img = image::RgbaImage::from_pixel(16, 16, image::Rgba([200, 200, 200, 255]));
+    img.write_to(
+        &mut std::io::Cursor::new(&mut png_bytes),
+        image::ImageFormat::Png,
+    )
+    .unwrap();
+    let png_path = tex_dir.join("coat_albedo.png");
+    std::fs::write(&png_path, &png_bytes).unwrap();
+    // Duplicate PNG in a second root to test ambiguous match warning
+    std::fs::write(extra_root_tex_dir.join("coat_albedo.png"), &png_bytes).unwrap();
+
+    // Write a sibling 16x16 BC7 sRGB KTX2 (4x4 blocks = 16 blocks * 16B = 256 bytes, ~4x smaller VRAM)
+    let mut ktx = vec![0u8; 104];
+    ktx[..12].copy_from_slice(&KTX2_MAGIC);
+    ktx[12..16].copy_from_slice(&146u32.to_le_bytes()); // VK_FORMAT_BC7_SRGB_BLOCK
+    ktx[16..20].copy_from_slice(&1u32.to_le_bytes());
+    ktx[20..24].copy_from_slice(&16u32.to_le_bytes());
+    ktx[24..28].copy_from_slice(&16u32.to_le_bytes());
+    ktx[36..40].copy_from_slice(&1u32.to_le_bytes());
+    ktx[40..44].copy_from_slice(&1u32.to_le_bytes());
+    ktx[44..48].copy_from_slice(&0u32.to_le_bytes());
+    ktx[80..88].copy_from_slice(&104u64.to_le_bytes());
+    ktx[88..96].copy_from_slice(&256u64.to_le_bytes());
+    ktx[96..104].copy_from_slice(&256u64.to_le_bytes());
+    ktx.extend_from_slice(&[0x55u8; 256]);
+    let ktx_path = tex_dir.join("coat_albedo.ktx2");
+    std::fs::write(&ktx_path, &ktx).unwrap();
+
+    // Minimal glTF referencing textures/species/coat_albedo.png
+    let mut bin = Vec::new();
+    for p in [[0.0f32, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]] {
+        for f in p {
+            bin.extend_from_slice(&f.to_le_bytes());
+        }
+    }
+    for i in [0u32, 1, 2] {
+        bin.extend_from_slice(&i.to_le_bytes());
+    }
+    std::fs::write(pack_dir.join("coat.bin"), &bin).unwrap();
+    let gltf_json = serde_json::json!({
+        "asset": { "version": "2.0" },
+        "scene": 0,
+        "scenes": [{ "nodes": [0] }],
+        "nodes": [{ "mesh": 0 }],
+        "meshes": [{
+            "primitives": [{
+                "attributes": { "POSITION": 0 },
+                "indices": 1,
+                "material": 0
+            }]
+        }],
+        "materials": [{
+            "name": "CoatMat",
+            "pbrMetallicRoughness": {
+                "baseColorTexture": { "index": 0 }
+            }
+        }],
+        "textures": [{ "source": 0 }],
+        "images": [{ "uri": "textures/species/coat_albedo.png" }],
+        "buffers": [{ "uri": "coat.bin", "byteLength": bin.len() }],
+        "bufferViews": [
+            { "buffer": 0, "byteOffset": 0, "byteLength": 36 },
+            { "buffer": 0, "byteOffset": 36, "byteLength": 12 }
+        ],
+        "accessors": [
+            { "bufferView": 0, "componentType": 5126, "count": 3, "type": "VEC3", "min": [0, 0, 0], "max": [1, 1, 0] },
+            { "bufferView": 1, "componentType": 5125, "count": 3, "type": "SCALAR" }
+        ]
+    });
+    let gltf_path = pack_dir.join("coat.gltf");
+    std::fs::write(&gltf_path, serde_json::to_vec_pretty(&gltf_json).unwrap()).unwrap();
+
+    // Without prefer_ktx2: loads PNG as RGBA8 (auto-discovered in ancestor assets/hd without search_roots!)
+    let png_asset = load_asset_with_options(
+        &gltf_path,
+        LoadOptions::metadata_only_with_roots(Vec::new()),
+    )
+    .unwrap();
+    assert_eq!(png_asset.textures.len(), 1);
+    assert_eq!(png_asset.textures[0].format, TexturePixelFormat::Rgba8);
+    assert_eq!(
+        png_asset.textures[0].source_path.as_deref(),
+        Some(png_path.as_path())
+    );
+    assert!(png_asset.ambiguous_textures.is_empty());
+
+    // With prefer_ktx2 = true: swaps to sibling .ktx2 and reduces texture VRAM estimate by ~4x
+    let ktx_asset = load_asset_with_options(
+        &gltf_path,
+        LoadOptions::metadata_only_with_roots(Vec::new()).with_prefer_ktx2(true),
+    )
+    .unwrap();
+    assert_eq!(
+        ktx_asset.textures[0].format,
+        TexturePixelFormat::Bc7RgbaUnormSrgb
+    );
+    assert_eq!(
+        ktx_asset.textures[0].source_path.as_deref(),
+        Some(ktx_path.as_path())
+    );
+    assert!(
+        ktx_asset.metrics.vram.texture_bytes < png_asset.metrics.vram.texture_bytes / 3,
+        "expected KTX2 BC7 VRAM ({}) to be much smaller than RGBA8 PNG VRAM ({})",
+        ktx_asset.metrics.vram.texture_bytes,
+        png_asset.metrics.vram.texture_bytes
+    );
+
+    // Adding an extra search root containing another copy triggers textures.ambiguous WARN
+    let amb_asset = load_asset_with_options(
+        &gltf_path,
+        LoadOptions::metadata_only_with_roots(vec![tmp.join("other_root")]),
+    )
+    .unwrap();
+    assert_eq!(amb_asset.ambiguous_textures.len(), 1);
+    let rep = validate_asset(&amb_asset, &ValidationPreset::default());
+    let amb_check = rep
+        .checks
+        .iter()
+        .find(|c| c.id == "textures.ambiguous")
+        .expect("textures.ambiguous check present");
+    assert_eq!(amb_check.status, CheckStatus::Warn);
+
+    // ProjectConfig::from_file placed OUTSIDE the pack still matches **/assets/hd/models/species/**
+    let cfg_path = config_dir.join(".meshwatch.toml");
+    std::fs::write(
+        &cfg_path,
+        r#"
+name = "Outer Base"
+[textures]
+prefer_ktx2 = false
+
+[[overrides]]
+glob = "**/assets/hd/models/species/**"
+name = "HD Species"
+[overrides.textures]
+prefer_ktx2 = true
+max_resolution = 4096
+"#,
+    )
+    .unwrap();
+    let cfg = ProjectConfig::from_file(&cfg_path).unwrap();
+    let resolved = cfg.resolve_for_asset(&gltf_path);
+    assert_eq!(resolved.preset.name, "HD Species");
+    assert_eq!(
+        resolved.matched_override(),
+        Some("**/assets/hd/models/species/**")
+    );
+    assert!(resolved.preset.textures.prefer_ktx2);
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}

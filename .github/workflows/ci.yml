@@ -50,6 +50,7 @@ jobs:
         uses: actions-rust-lang/setup-rust-toolchain@3f76200202540b8520e0c156f4476e06c333d410 # v2.0.2
         with:
           toolchain: stable
+          target: wasm32-unknown-unknown
           components: rustfmt, clippy
 
       - name: Check formatting
@@ -58,5 +59,8 @@ jobs:
       - name: Run Clippy (mw-core & mw-cli)
         run: cargo clippy -p mw-core -p mw-cli --all-targets --locked -- -D warnings
 
-      - name: Run tests (mw-core & mw-cli)
-        run: cargo test -p mw-core -p mw-cli --locked
+      - name: Run Clippy (mw-web wasm32)
+        run: cargo clippy --target wasm32-unknown-unknown -p mw-web --locked -- -D warnings
+
+      - name: Run tests (mw-core, mw-cli & mw-web)
+        run: cargo test -p mw-core -p mw-cli -p mw-web --locked

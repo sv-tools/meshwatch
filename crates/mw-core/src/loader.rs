@@ -3,13 +3,14 @@ use crate::animation::{
     PrimitiveAnimationBinding, SceneNode, SkinData,
 };
 use crate::asset::{
-    AssetMetrics, BoundingBox, LoadedAsset, MaterialInfo, MemoryFootprint, MeshPrimitive,
-    PivotMetrics, TextureData, TexturePixelFormat, TextureUsage, Vertex,
+    AmbiguousTexture, AssetMetrics, BoundingBox, LoadedAsset, MaterialInfo, MemoryFootprint,
+    MeshPrimitive, PivotMetrics, TextureData, TexturePixelFormat, TextureUsage, Vertex,
 };
 use crate::ktx2;
 use crate::topology::analyze_topology;
 use glam::{Mat3, Mat4, Quat, Vec2, Vec3};
 use gltf::mesh::Mode;
+#[cfg(not(target_arch = "wasm32"))]
 use rayon::prelude::*;
 use std::io::Cursor;
 use std::path::{Path, PathBuf};
@@ -28,6 +29,8 @@ pub struct LoadOptions {
     /// Extra root directories searched when resolving external texture URIs (checked after the
     /// model's own directory and before ancestor fallback).
     pub texture_search_roots: Vec<PathBuf>,
+    /// When `true`, prefer a sibling `.ktx2` file of the same stem when a glTF references `.png`/`.jpg`.
+    pub prefer_ktx2: bool,
 }
 
 impl Default for LoadOptions {
@@ -35,6 +38,7 @@ impl Default for LoadOptions {
         Self {
             decode_pixels: true,
             texture_search_roots: Vec::new(),
+            prefer_ktx2: false,
         }
     }
 }
@@ -43,12 +47,14 @@ impl LoadOptions {
     pub const METADATA_ONLY: Self = Self {
         decode_pixels: false,
         texture_search_roots: Vec::new(),
+        prefer_ktx2: false,
     };
 
     pub fn with_texture_roots(roots: Vec<PathBuf>) -> Self {
         Self {
             decode_pixels: true,
             texture_search_roots: roots,
+            prefer_ktx2: false,
         }
     }
 
@@ -56,7 +62,13 @@ impl LoadOptions {
         Self {
             decode_pixels: false,
             texture_search_roots: roots,
+            prefer_ktx2: false,
         }
+    }
+
+    pub fn with_prefer_ktx2(mut self, prefer: bool) -> Self {
+        self.prefer_ktx2 = prefer;
+        self
     }
 }
 
@@ -245,12 +257,13 @@ fn build_loaded_asset(
     options: LoadOptions,
 ) -> Result<LoadedAsset, LoadError> {
     let base_dir = path.as_deref().and_then(Path::parent);
-    let (mut textures, image_remap, missing_textures) = load_document_images(
+    let (mut textures, image_remap, missing_textures, ambiguous_textures) = load_document_images(
         &document,
         &buffers,
         base_dir,
         &options.texture_search_roots,
         options.decode_pixels,
+        options.prefer_ktx2,
     );
 
     let mut materials: Vec<MaterialInfo> = Vec::new();
@@ -355,6 +368,7 @@ fn build_loaded_asset(
             &mut materials,
             &mut textures,
             options.decode_pixels,
+            options.prefer_ktx2,
         );
     }
 
@@ -418,6 +432,7 @@ fn build_loaded_asset(
         materials,
         textures,
         missing_textures,
+        ambiguous_textures,
         metrics,
         animation,
     })
@@ -518,9 +533,16 @@ fn load_document_images(
     base_dir: Option<&Path>,
     extra_roots: &[PathBuf],
     decode_pixels: bool,
-) -> (Vec<TextureData>, Vec<Option<usize>>, Vec<String>) {
+    prefer_ktx2: bool,
+) -> (
+    Vec<TextureData>,
+    Vec<Option<usize>>,
+    Vec<String>,
+    Vec<AmbiguousTexture>,
+) {
     let img_count = document.images().len();
     let mut jobs: Vec<ImageJob<'_>> = Vec::with_capacity(img_count);
+    let mut ambiguous = Vec::new();
 
     for img in document.images() {
         let tex_name = img.name().map(str::to_string);
@@ -544,12 +566,27 @@ fn load_document_images(
                 if let Some(rest) = uri.strip_prefix("data:") {
                     jobs.push(ImageJob::DataUri { tex_name, rest });
                 } else if base_dir.is_some() || !extra_roots.is_empty() {
-                    match resolve_external_uri(base_dir, extra_roots, uri, decode_pixels) {
-                        Some(resolved) => jobs.push(ImageJob::ExternalFile {
-                            tex_name,
-                            uri: uri.to_string(),
-                            resolved,
-                        }),
+                    match resolve_external_uri(
+                        base_dir,
+                        extra_roots,
+                        uri,
+                        decode_pixels,
+                        prefer_ktx2,
+                    ) {
+                        Some(resolved) => {
+                            if !resolved.alternatives.is_empty() {
+                                ambiguous.push(AmbiguousTexture {
+                                    uri: uri.to_string(),
+                                    selected: resolved.selected.clone(),
+                                    alternatives: resolved.alternatives,
+                                });
+                            }
+                            jobs.push(ImageJob::ExternalFile {
+                                tex_name,
+                                uri: uri.to_string(),
+                                resolved: resolved.selected,
+                            });
+                        }
                         None => jobs.push(ImageJob::Missing(uri.to_string())),
                     }
                 } else {
@@ -559,7 +596,8 @@ fn load_document_images(
         }
     }
 
-    // Parallelize full pixel decoding across cores via rayon work-stealing.
+    // Parallelize full pixel decoding across cores on native via rayon work-stealing.
+    #[cfg(not(target_arch = "wasm32"))]
     let outputs: Vec<ImageJobOutput> = if decode_pixels && jobs.len() >= 2 {
         jobs.into_par_iter()
             .map(|job| execute_image_job(job, true))
@@ -569,6 +607,11 @@ fn load_document_images(
             .map(|job| execute_image_job(job, decode_pixels))
             .collect()
     };
+    #[cfg(target_arch = "wasm32")]
+    let outputs: Vec<ImageJobOutput> = jobs
+        .into_iter()
+        .map(|job| execute_image_job(job, decode_pixels))
+        .collect();
 
     let mut textures = Vec::with_capacity(outputs.len());
     let mut remap = Vec::with_capacity(outputs.len());
@@ -611,28 +654,38 @@ fn load_document_images(
         }
     }
 
-    (textures, remap, missing)
+    (textures, remap, missing, ambiguous)
+}
+
+struct ResolvedExternalUri {
+    selected: PathBuf,
+    alternatives: Vec<PathBuf>,
 }
 
 /// Resolves an external glTF image URI against `base_dir`, explicit `extra_roots`
 /// (from `[textures] search_roots` / `--texture-root`), and up to `MAX_ANCESTOR_SEARCH_DEPTH`
 /// parent directories.
 ///
-/// For `.ktx2` URIs:
-/// - In metadata-only mode (`!decode_pixels`), resolves `.ktx2` directly so header dimensions and
-///   format are inspected from the actual file (falling back to sibling `.png`/`.jpg` if absent).
-/// - In full decode mode (`decode_pixels`), prefers directly GPU-loadable uncompressed `.ktx2`
-///   (BC1/BC3/BC4/BC5/BC7/RGBA8), falling back to sibling `.png`/`.jpg` for supercompressed
-///   `.ktx2` files or when only raster siblings exist.
+/// - For `.ktx2` URIs, loads `.ktx2` directly (falling back to sibling `.png`/`.jpg` when
+///   supercompressed or absent).
+/// - When `prefer_ktx2` is `true` and the URI points to `.png`/`.jpg`/`.jpeg`, prefers a sibling
+///   `.ktx2` in the same root when usable.
+/// - Scans all candidate roots so ambiguous multi-root matches are surfaced as warnings.
 fn resolve_external_uri(
     base_dir: Option<&Path>,
     extra_roots: &[PathBuf],
     uri: &str,
     decode_pixels: bool,
-) -> Option<PathBuf> {
+    prefer_ktx2: bool,
+) -> Option<ResolvedExternalUri> {
     let decoded_uri = percent_decode(uri);
     let rel = Path::new(&decoded_uri);
     let is_ktx2 = ktx2::is_ktx2_path(rel);
+    let is_raster = rel.extension().and_then(|s| s.to_str()).is_some_and(|e| {
+        e.eq_ignore_ascii_case("png")
+            || e.eq_ignore_ascii_case("jpg")
+            || e.eq_ignore_ascii_case("jpeg")
+    });
 
     let mut candidate_roots: Vec<&Path> =
         Vec::with_capacity(extra_roots.len() + MAX_ANCESTOR_SEARCH_DEPTH + 1);
@@ -655,31 +708,61 @@ fn resolve_external_uri(
         }
     }
 
+    let ktx2_usable = |path: &Path| -> bool {
+        if !path.is_file() {
+            return false;
+        }
+        if !decode_pixels {
+            return true;
+        }
+        ktx2::read_ktx2_header_file(path).is_ok_and(|hdr| hdr.is_directly_gpu_loadable())
+    };
+
+    let mut matches: Vec<PathBuf> = Vec::new();
+    let mut seen_canon: Vec<PathBuf> = Vec::new();
+
     for root in candidate_roots {
         let full = root.join(rel);
-        if is_ktx2 {
-            if full.is_file() {
-                if !decode_pixels {
-                    return Some(full);
-                }
-                if let Ok(hdr) = ktx2::read_ktx2_header_file(&full)
-                    && hdr.is_directly_gpu_loadable()
-                {
-                    return Some(full);
-                }
+        let found_in_root: Option<PathBuf> = if is_ktx2 {
+            if ktx2_usable(&full) {
+                Some(full)
+            } else {
+                ["png", "jpg", "jpeg"]
+                    .into_iter()
+                    .map(|ext| full.with_extension(ext))
+                    .find(|alt| alt.is_file())
             }
-            for ext in ["png", "jpg", "jpeg"] {
-                let alt = full.with_extension(ext);
-                if alt.is_file() {
-                    return Some(alt);
-                }
+        } else if prefer_ktx2 && is_raster {
+            let ktx = full.with_extension("ktx2");
+            if ktx2_usable(&ktx) {
+                Some(ktx)
+            } else if full.is_file() {
+                Some(full)
+            } else {
+                None
             }
         } else if full.is_file() {
-            return Some(full);
+            Some(full)
+        } else {
+            None
+        };
+
+        if let Some(hit) = found_in_root {
+            let canon = std::fs::canonicalize(&hit).unwrap_or_else(|_| hit.clone());
+            if !seen_canon.contains(&canon) {
+                seen_canon.push(canon);
+                matches.push(hit);
+            }
         }
     }
 
-    None
+    let mut iter = matches.into_iter();
+    let selected = iter.next()?;
+    let alternatives: Vec<PathBuf> = iter.collect();
+    Some(ResolvedExternalUri {
+        selected,
+        alternatives,
+    })
 }
 
 fn discover_sibling_textures(
@@ -688,6 +771,7 @@ fn discover_sibling_textures(
     materials: &mut Vec<MaterialInfo>,
     textures: &mut Vec<TextureData>,
     decode_pixels: bool,
+    prefer_ktx2: bool,
 ) {
     let Some(dir) = model_path.parent() else {
         return;
@@ -738,12 +822,18 @@ fn discover_sibling_textures(
                 "_col",
                 "_bc",
             ],
+            prefer_ktx2,
         )
     } else {
         None
     };
     let nrm_path = if needs_nrm {
-        find_sibling_map(&search_dirs, &stems, &["_normal", "_norm", "_nrm", "_nor"])
+        find_sibling_map(
+            &search_dirs,
+            &stems,
+            &["_normal", "_norm", "_nrm", "_nor"],
+            prefer_ktx2,
+        )
     } else {
         None
     };
@@ -759,17 +849,18 @@ fn discover_sibling_textures(
                 "_metallic_roughness",
                 "_metallicroughness",
             ],
+            prefer_ktx2,
         )
     } else {
         None
     };
     let emissive_path = if needs_emissive {
-        find_sibling_map(&search_dirs, &stems, &["_emissive", "_emit"])
+        find_sibling_map(&search_dirs, &stems, &["_emissive", "_emit"], prefer_ktx2)
     } else {
         None
     };
     let ao_path = if needs_ao {
-        find_sibling_map(&search_dirs, &stems, &["_ao", "_occlusion"])
+        find_sibling_map(&search_dirs, &stems, &["_ao", "_occlusion"], prefer_ktx2)
     } else {
         None
     };
@@ -801,6 +892,7 @@ fn discover_sibling_textures(
         }
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     let decoded_siblings: Vec<(PathBuf, TextureUsage, Option<DecodedImage>)> =
         if decode_pixels && found.len() >= 2 {
             found
@@ -823,6 +915,18 @@ fn discover_sibling_textures(
                 })
                 .collect()
         };
+    #[cfg(target_arch = "wasm32")]
+    let decoded_siblings: Vec<(PathBuf, TextureUsage, Option<DecodedImage>)> = found
+        .into_iter()
+        .map(|(p, usage)| {
+            let img = if decode_pixels {
+                decode_image_file(&p).ok()
+            } else {
+                read_image_dimensions_file(&p).ok()
+            };
+            (p, usage, img)
+        })
+        .collect();
 
     for (p, usage, decoded) in decoded_siblings {
         let Some(decoded) = decoded else {
@@ -867,11 +971,21 @@ fn discover_sibling_textures(
     }
 }
 
-fn find_sibling_map(dirs: &[PathBuf], stems: &[String], suffixes: &[&str]) -> Option<PathBuf> {
+fn find_sibling_map(
+    dirs: &[PathBuf],
+    stems: &[String],
+    suffixes: &[&str],
+    prefer_ktx2: bool,
+) -> Option<PathBuf> {
+    let exts: [&str; 4] = if prefer_ktx2 {
+        ["ktx2", "png", "jpg", "jpeg"]
+    } else {
+        ["png", "jpg", "jpeg", "ktx2"]
+    };
     for dir in dirs {
         for stem in stems {
             for suffix in suffixes {
-                for ext in ["png", "jpg", "jpeg", "ktx2"] {
+                for ext in exts {
                     let candidate = dir.join(format!("{stem}{suffix}.{ext}"));
                     if candidate.is_file() {
                         return Some(candidate);

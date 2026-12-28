@@ -1,7 +1,9 @@
 use crate::asset::{MeshPrimitive, Vertex};
 use glam::{Mat3, Mat4, Quat, Vec3};
+#[cfg(not(target_arch = "wasm32"))]
 use rayon::prelude::*;
 
+#[cfg(not(target_arch = "wasm32"))]
 const PARALLEL_SKIN_VERTEX_THRESHOLD: usize = 16_384;
 
 /// glTF animation sampler interpolation mode.
@@ -313,6 +315,7 @@ impl AnimationData {
                     transform_vertex_fast(v, skin_mat)
                 };
 
+                #[cfg(not(target_arch = "wasm32"))]
                 if v_len >= PARALLEL_SKIN_VERTEX_THRESHOLD {
                     binding
                         .local_vertices
@@ -321,15 +324,15 @@ impl AnimationData {
                         .zip(binding.weights.par_iter())
                         .map(skin_one)
                         .collect_into_vec(out);
-                } else {
-                    for item in binding
-                        .local_vertices
-                        .iter()
-                        .zip(binding.joints.iter())
-                        .zip(binding.weights.iter())
-                    {
-                        out.push(skin_one(item));
-                    }
+                    continue;
+                }
+                for item in binding
+                    .local_vertices
+                    .iter()
+                    .zip(binding.joints.iter())
+                    .zip(binding.weights.iter())
+                {
+                    out.push(skin_one(item));
                 }
                 continue;
             }

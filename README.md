@@ -1,12 +1,15 @@
 # meshwatch
 
-Fast, local-first, zero-telemetry `.glb` / `.gltf` asset inspector and validator built in Rust with native `wgpu` (Metal on macOS) and `egui`.
+Fast, local-first, zero-telemetry `.glb` / `.gltf` asset inspector and validator built in Rust with native `wgpu` (Metal on macOS, WebGPU + WebGL2 in browser) and `egui`.
+
+**Live Browser Demo (WebAssembly):** https://meshwatch.vilgelm.com (runs 100% locally in your browser — drag and drop any `.glb` with zero uploads).
 
 ## Workspace Structure
 
 - `crates/mw-core` — Shared `.glb`/`.gltf` loader, world-space geometry & bounding-box computation, spatially welded manifold/open-edge analyzer, and TOML/JSON rule validator.
 - `crates/mw-cli` (`meshwatch-cli`) — Headless CLI validator & asset spec inspector for terminal workflows and CI.
 - `crates/mw-app` (`meshwatch`) — Native macOS `wgpu` + `winit` + `egui` viewer with drag-and-drop loading, orbit camera, wireframe & open-edge overlays, and PBR channel views.
+- `crates/mw-web` — WebAssembly (`wasm32-unknown-unknown`) browser inspector with WebGPU + automatic WebGL2 fallback, auto-deployed via GitHub Pages to [meshwatch.vilgelm.com](https://meshwatch.vilgelm.com).
 - `presets/default_game_asset.toml` — Default validation preset (meters scale, Y-up, +Z front, `<= 12,000` tris, watertight manifold, single material, `<= 2048x2048` PBR maps).
 - `assets/` — Lightweight `.glb` fixtures for automated tests and quick dogfooding.
 
@@ -34,7 +37,13 @@ meshwatch-cli check assets/cube_valid.glb
 # Batch-validate an entire directory recursively (parallel via rayon; exits 1 on failure)
 meshwatch-cli check assets/ --recursive
 
-# Override budgets, vertex/topology limits, or external texture roots
+# Grouped batch summary (warnings/failures by rule + worst N offenders + peak metrics)
+meshwatch-cli check assets/ -r --summary --top 5
+
+# Pass a full .meshwatch.toml project config (including [[overrides]]) explicitly — works even for packs outside the repo
+meshwatch-cli check /path/to/external-pack -r --preset .meshwatch.toml --summary
+
+# Override budgets, vertex/topology limits, KTX2 VRAM preference, or external texture roots
 meshwatch-cli check assets/ \
   -r \
   --budget 12000 \
@@ -42,14 +51,15 @@ meshwatch-cli check assets/ \
   --max-non-manifold-edges 0 \
   --max-degenerate-triangles 40 \
   --texture-root assets/hd \
+  --prefer-ktx2 \
   --allow-open-edges \
   --strict
 
-# Machine-readable JSON output (unified {preset, total, passed, warned, failed, results} schema for 1 or N files)
+# Machine-readable JSON output (unified {preset, total, passed, warned, failed, summary, results} schema for 1 or N files)
 meshwatch-cli check assets/cube_valid.glb --json
 
-# Detailed geometry / material / texture (incl. KTX2 BCn formats) / VRAM / animation dump
-meshwatch-cli inspect assets/cube_valid.glb --texture-root assets/hd
+# Detailed geometry / material / texture (with resolved source_path & KTX2 BCn formats) / VRAM / animation dump
+meshwatch-cli inspect assets/cube_valid.glb --prefer-ktx2 --texture-root assets/hd
 
 # Convert / repack into self-contained .glb or .obj / .stl / .ply
 meshwatch-cli convert assets/cube_valid.glb out.obj
@@ -57,7 +67,10 @@ meshwatch-cli convert assets/cube_valid.glb out.obj
 
 ### Project Configuration (`.meshwatch.toml`)
 
-Place a `.meshwatch.toml` at your repository root (auto-discovered walking up to `.git`) to configure per-asset-type budgets and external texture roots for both `meshwatch-cli` and `meshwatch` (including MCP `load_asset`). Unknown keys are rejected with a clear parse error naming the file and field.
+Place a `.meshwatch.toml` at your repository root (auto-discovered walking up to `.git`), or pass it explicitly via `--preset <file>` / `--config <file>` to configure per-asset-type budgets and external texture roots for both `meshwatch-cli` and `meshwatch` (including MCP `load_asset`). Unknown keys are rejected with a clear parse error naming the file and field.
+
+- **Override glob matching**: Assets inside the config's directory are matched against their relative POSIX path (e.g. `props/crate.glb`). Assets **outside** the config's directory (such as external asset packs validated with `--preset .meshwatch.toml`) are matched against their canonical POSIX path without a leading `/`, so globs starting with `**/` (for example `**/assets/hd/models/species/**`) match regardless of where the pack lives on disk.
+- **Scoping `search_roots` (important)**: Pack-internal textures under ancestor directories (such as a pack's own `assets/hd/textures/...` next to `assets/hd/models/...`) are discovered **automatically** without configuring `search_roots`. **Avoid setting `search_roots` at the top level** if your project mixes low-poly and HD textures that share filenames — a top-level `search_roots` can cause low-poly models to pick up higher-resolution HD textures of the same name. Instead, set `search_roots` only inside specific `[[overrides]]` sections that need cross-directory lookup. When an external texture URI matches files in more than one search root, `meshwatch` emits a `textures.ambiguous` warning listing both the selected file and all alternatives.
 
 ```toml
 name = "Project Base"
@@ -85,8 +98,16 @@ max_degenerate_triangles = 40
 
 [textures]
 max_resolution = 2048
-# Directories (relative to .meshwatch.toml; globs supported) searched for external PNG/JPG/KTX2 URIs
-search_roots = ["assets/hd"]
+# Prefer a sibling .ktx2 file when the glTF references .png/.jpg (gives accurate compressed BCn VRAM estimates & GPU loading)
+prefer_ktx2 = true
+
+[[overrides]]
+glob = "**/assets/hd/models/**"
+name = "HD Pack"
+[overrides.textures]
+# Scope search_roots per override rather than at the top level (note: ancestor pack dirs like assets/hd are already auto-discovered)
+# search_roots = ["shared/hd_textures"]
+max_resolution = 4096
 
 [[overrides]]
 glob = "**/*_lod1.glb"
@@ -101,8 +122,8 @@ require_watertight = false
 ### Native Viewer (`mw-app` / `meshwatch`)
 
 ```bash
-# Launch with one or more .glb/.gltf files and optional extra texture search roots
-meshwatch --texture-root assets/hd assets/cube_valid.glb
+# Launch with one or more .glb/.gltf files, optional extra texture search roots, and --prefer-ktx2
+meshwatch --prefer-ktx2 --texture-root assets/hd assets/cube_valid.glb
 ```
 
 #### Viewer Controls & Features
@@ -122,11 +143,11 @@ meshwatch --texture-root assets/hd assets/cube_valid.glb
 
 ### Available MCP Tools
 - `get_state` — Inspect loaded asset metrics, bounding box, topology, validation report, camera, and view state.
-- `load_asset` — Load a `.glb`/`.gltf` file into the live viewer and validate it.
-- `set_view` — Switch `render_mode` (`pbr_lit`, `base_color`, `normal`, `metallic`, `roughness`) and toggle `show_wireframe`, `show_grid`, `show_open_edges`, and `show_inspector`.
+- `load_asset` — Load a `.glb`/`.gltf` file into the live viewer (with optional `texture_roots` and `prefer_ktx2`) and validate it.
+- `set_view` — Switch `render_mode` (`pbr_lit`, `base_color`, `normal`, `metallic`, `roughness`, `emissive`, `ao`, `uvs`, `uv_checker`, `clay`, `backfaces`) and toggle `show_wireframe`, `show_grid`, `show_open_edges`, `show_bounds`, `lighting_preset`, `background_preset`, `turntable`, and `show_inspector`.
 - `set_camera` — Orbit/frame the camera via `preset` (`front`, `back`, `left`, `right`, `top`, `bottom`, `iso`), `yaw_deg`, `pitch_deg`, `distance`, `target`, or `frame`.
-- `set_validation_rules` — Live-update triangle/material/texture/watertightness rules or reset to default.
-- `take_screenshot` — Render the live 3D viewport (with or without HUD via `include_hud`) to PNG, returning an MCP `image` block directly to the AI agent and optionally saving to `save_path`.
+- `set_validation_rules` — Live-update triangle/vertex/material/texture/topology rules or reset to default.
+- `take_screenshot` — Render the live 3D viewport to PNG, returning an MCP `image` block directly to the AI agent and optionally saving to `save_path`. Supports both single-view captures (`include_hud`) and labeled **multi-view contact sheets** in a single call via `render_modes` (e.g. `["pbr_lit", "base_color", "normal", "roughness"]`) and/or `camera_presets` (e.g. `["front", "back", "left", "right"]`).
 
 ## Running Tests
 

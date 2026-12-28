@@ -84,6 +84,7 @@ pub enum McpCommand {
         path: PathBuf,
         frame_camera: bool,
         texture_roots: Vec<PathBuf>,
+        prefer_ktx2: Option<bool>,
     },
     AttachTexture {
         path: PathBuf,
@@ -135,6 +136,8 @@ pub enum McpCommand {
         width: Option<u32>,
         height: Option<u32>,
         include_hud: bool,
+        render_modes: Vec<String>,
+        camera_presets: Vec<String>,
         save_path: Option<PathBuf>,
     },
 }
@@ -414,10 +417,12 @@ fn parse_tool_call(name: &str, args: &Value) -> Result<McpCommand, String> {
                         .collect()
                 })
                 .unwrap_or_default();
+            let prefer_ktx2 = args.get("prefer_ktx2").and_then(Value::as_bool);
             Ok(McpCommand::LoadAsset {
                 path: PathBuf::from(path),
                 frame_camera,
                 texture_roots,
+                prefer_ktx2,
             })
         }
         "attach_texture" => {
@@ -549,18 +554,42 @@ fn parse_tool_call(name: &str, args: &Value) -> Result<McpCommand, String> {
                 .and_then(Value::as_bool)
                 .unwrap_or(false),
         }),
-        "take_screenshot" => Ok(McpCommand::TakeScreenshot {
-            width: args.get("width").and_then(Value::as_u64).map(|v| v as u32),
-            height: args.get("height").and_then(Value::as_u64).map(|v| v as u32),
-            include_hud: args
-                .get("include_hud")
-                .and_then(Value::as_bool)
-                .unwrap_or(true),
-            save_path: args
-                .get("save_path")
-                .and_then(Value::as_str)
-                .map(PathBuf::from),
-        }),
+        "take_screenshot" => {
+            let render_modes = args
+                .get("render_modes")
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(Value::as_str)
+                        .map(str::to_string)
+                        .collect()
+                })
+                .unwrap_or_default();
+            let camera_presets = args
+                .get("camera_presets")
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(Value::as_str)
+                        .map(str::to_string)
+                        .collect()
+                })
+                .unwrap_or_default();
+            Ok(McpCommand::TakeScreenshot {
+                width: args.get("width").and_then(Value::as_u64).map(|v| v as u32),
+                height: args.get("height").and_then(Value::as_u64).map(|v| v as u32),
+                include_hud: args
+                    .get("include_hud")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(true),
+                render_modes,
+                camera_presets,
+                save_path: args
+                    .get("save_path")
+                    .and_then(Value::as_str)
+                    .map(PathBuf::from),
+            })
+        }
         other => Err(format!("unknown tool: {other}")),
     }
 }
@@ -594,6 +623,10 @@ fn tool_definitions() -> Value {
                         "type": "array",
                         "items": { "type": "string" },
                         "description": "Optional extra root directories searched for external texture URIs (in addition to [textures] search_roots in .meshwatch.toml)."
+                    },
+                    "prefer_ktx2": {
+                        "type": "boolean",
+                        "description": "Prefer a sibling .ktx2 texture when glTF references .png/.jpg (overrides .meshwatch.toml [textures] prefer_ktx2 when set)."
                     }
                 },
                 "required": ["path"],
@@ -771,7 +804,7 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "take_screenshot",
-            "description": "Render and capture the live 3D viewport (with or without the egui HUD) as a PNG image returned directly to the AI agent, optionally saving it to disk.",
+            "description": "Render and capture the live 3D viewport (single view or labeled multi-view contact sheet via render_modes and/or camera_presets) as a PNG image returned directly to the AI agent, optionally saving it to disk.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -779,17 +812,33 @@ fn tool_definitions() -> Value {
                         "type": "integer",
                         "minimum": 64,
                         "maximum": 3840,
-                        "description": "Output image width in pixels (default: current logical window width)."
+                        "description": "Output image width in pixels (for single view: default current logical window width; for multi-view contact sheet: per-tile width, default 640)."
                     },
                     "height": {
                         "type": "integer",
                         "minimum": 64,
                         "maximum": 2160,
-                        "description": "Output image height in pixels (default: current logical window height)."
+                        "description": "Output image height in pixels (for single view: default current logical window height; for multi-view contact sheet: per-tile height, default 480)."
                     },
                     "include_hud": {
                         "type": "boolean",
-                        "description": "Include the toolbar and inspector HUD overlay (default true; set false for a clean 3D-only render)."
+                        "description": "Include the toolbar and inspector HUD overlay on single-view captures (default true; set false for a clean 3D-only render). Ignored on multi-view contact sheets."
+                    },
+                    "render_modes": {
+                        "type": "array",
+                        "items": {
+                            "type": "string",
+                            "enum": ["pbr_lit", "base_color", "normal", "metallic", "roughness", "emissive", "ao", "uvs", "uv_checker", "clay", "backfaces"]
+                        },
+                        "description": "Optional list of render modes to render side-by-side in a single labeled contact sheet PNG (e.g. ['pbr_lit', 'base_color', 'normal', 'roughness'])."
+                    },
+                    "camera_presets": {
+                        "type": "array",
+                        "items": {
+                            "type": "string",
+                            "enum": ["front", "back", "left", "right", "top", "bottom", "iso"]
+                        },
+                        "description": "Optional list of camera presets to capture in a single labeled contact sheet PNG. When combined with render_modes, produces a camera-rows x mode-columns grid (up to 16 tiles)."
                     },
                     "save_path": {
                         "type": "string",
@@ -884,7 +933,13 @@ mod tests {
 
         let shot = parse_tool_call(
             "take_screenshot",
-            &json!({ "width": 800, "height": 600, "include_hud": false }),
+            &json!({
+                "width": 800,
+                "height": 600,
+                "include_hud": false,
+                "render_modes": ["pbr_lit", "normal"],
+                "camera_presets": ["front", "back"]
+            }),
         )
         .unwrap();
         assert!(matches!(
@@ -893,8 +948,10 @@ mod tests {
                 width: Some(800),
                 height: Some(600),
                 include_hud: false,
+                ref render_modes,
+                ref camera_presets,
                 save_path: None
-            }
+            } if render_modes == &["pbr_lit", "normal"] && camera_presets == &["front", "back"]
         ));
 
         let view = parse_tool_call(

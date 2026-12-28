@@ -111,19 +111,64 @@ struct TexturePatch {
     require_metallic_roughness: Option<bool>,
     fail_on_missing_maps: Option<bool>,
     search_roots: Option<Vec<String>>,
+    prefer_ktx2: Option<bool>,
 }
 
-struct ParsedProjectConfig {
+/// Loaded project config (plain preset or full `.meshwatch.toml` with `[[overrides]]`).
+#[derive(Debug, Clone)]
+pub struct ProjectConfig {
+    source_path: PathBuf,
     canon_dir: PathBuf,
     base_preset: ValidationPreset,
     overrides: Vec<RuleOverride>,
+}
+
+impl ProjectConfig {
+    /// Loads a `.toml` (with optional `[[overrides]]`) or `.json` validation config file.
+    pub fn from_file(path: impl AsRef<Path>) -> Result<Self, PresetError> {
+        let path = path.as_ref();
+        let ext = path
+            .extension()
+            .and_then(|s| s.to_str())
+            .map(|s| s.to_ascii_lowercase());
+        if ext.as_deref() == Some("json") {
+            let base_preset = ValidationPreset::from_file(path)?;
+            let config_dir = path.parent().unwrap_or_else(|| Path::new("."));
+            let canon_dir =
+                std::fs::canonicalize(config_dir).unwrap_or_else(|_| config_dir.to_path_buf());
+            return Ok(Self {
+                source_path: path.to_path_buf(),
+                canon_dir,
+                base_preset,
+                overrides: Vec::new(),
+            });
+        }
+        load_parsed_config(path)
+    }
+
+    /// Evaluates base rules and any matching `[[overrides]]` globs for `asset_path`.
+    ///
+    /// Assets inside the config's directory are matched against their relative POSIX path;
+    /// assets outside the config's directory are matched against their canonical POSIX path
+    /// (without leading `/`), so patterns like `**/assets/hd/models/**` work everywhere.
+    pub fn resolve_for_asset(&self, asset_path: &Path) -> ResolvedPreset {
+        evaluate_parsed_config(self, asset_path)
+    }
+
+    pub fn base_preset(&self) -> &ValidationPreset {
+        &self.base_preset
+    }
+
+    pub fn source_path(&self) -> &Path {
+        &self.source_path
+    }
 }
 
 /// Reusable cache for batch validation so `.meshwatch.toml` is discovered and parsed once per repo.
 #[derive(Default)]
 pub struct ProjectConfigCache {
     dir_to_config: HashMap<PathBuf, Option<PathBuf>>,
-    parsed_configs: HashMap<PathBuf, ParsedProjectConfig>,
+    parsed_configs: HashMap<PathBuf, ProjectConfig>,
 }
 
 impl ProjectConfigCache {
@@ -156,11 +201,11 @@ impl ProjectConfigCache {
         }
 
         let parsed = &self.parsed_configs[&config_path];
-        Ok(evaluate_parsed_config(parsed, &config_path, asset_path))
+        Ok(evaluate_parsed_config(parsed, asset_path))
     }
 }
 
-fn load_parsed_config(config_path: &Path) -> Result<ParsedProjectConfig, PresetError> {
+fn load_parsed_config(config_path: &Path) -> Result<ProjectConfig, PresetError> {
     let text = std::fs::read_to_string(config_path).map_err(|source| PresetError::Io {
         path: config_path.to_path_buf(),
         source,
@@ -185,18 +230,15 @@ fn load_parsed_config(config_path: &Path) -> Result<ParsedProjectConfig, PresetE
     let config_dir = config_path.parent().unwrap_or_else(|| Path::new("."));
     let canon_dir = std::fs::canonicalize(config_dir).unwrap_or_else(|_| config_dir.to_path_buf());
 
-    Ok(ParsedProjectConfig {
+    Ok(ProjectConfig {
+        source_path: config_path.to_path_buf(),
         canon_dir,
         base_preset,
         overrides: cfg.overrides,
     })
 }
 
-fn evaluate_parsed_config(
-    parsed: &ParsedProjectConfig,
-    config_path: &Path,
-    asset_path: &Path,
-) -> ResolvedPreset {
+fn evaluate_parsed_config(parsed: &ProjectConfig, asset_path: &Path) -> ResolvedPreset {
     let mut preset = parsed.base_preset.clone();
     let rel_str = compute_relative_posix_path(&parsed.canon_dir, asset_path);
     let mut matched_overrides = Vec::new();
@@ -219,7 +261,7 @@ fn evaluate_parsed_config(
 
     ResolvedPreset {
         preset,
-        source_path: Some(config_path.to_path_buf()),
+        source_path: Some(parsed.source_path.clone()),
         matched_overrides,
     }
 }
@@ -327,6 +369,9 @@ fn apply_fields(
         }
         if let Some(roots) = &tx.search_roots {
             preset.textures.search_roots = roots.clone();
+        }
+        if let Some(v) = tx.prefer_ktx2 {
+            preset.textures.prefer_ktx2 = v;
         }
     }
 }
@@ -476,7 +521,7 @@ pub fn resolve_preset_for_asset(asset_path: &Path) -> Result<ResolvedPreset, Pre
     };
 
     let parsed = load_parsed_config(&config_path)?;
-    Ok(evaluate_parsed_config(&parsed, &config_path, asset_path))
+    Ok(evaluate_parsed_config(&parsed, asset_path))
 }
 
 fn compute_relative_posix_path(canon_dir: &Path, asset_path: &Path) -> String {
@@ -490,7 +535,7 @@ fn compute_relative_posix_path(canon_dir: &Path, asset_path: &Path) -> String {
         }
     });
 
-    let rel = canon_asset.strip_prefix(canon_dir).unwrap_or(asset_path);
+    let rel = canon_asset.strip_prefix(canon_dir).unwrap_or(&canon_asset);
     normalize_posix(rel.to_string_lossy().as_ref()).into_owned()
 }
 
