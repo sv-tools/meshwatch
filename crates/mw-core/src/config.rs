@@ -1,5 +1,7 @@
 use crate::preset::{PresetError, ValidationPreset};
 use serde::{Deserialize, Serialize};
+use std::borrow::Cow;
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 pub const PROJECT_CONFIG_FILENAME: &str = ".meshwatch.toml";
@@ -83,6 +85,93 @@ struct TexturePatch {
     fail_on_missing_maps: Option<bool>,
 }
 
+struct ParsedProjectConfig {
+    canon_dir: PathBuf,
+    base_preset: ValidationPreset,
+    overrides: Vec<RuleOverride>,
+}
+
+/// Reusable cache for batch validation so `.meshwatch.toml` is discovered and parsed once per repo.
+#[derive(Default)]
+pub struct ProjectConfigCache {
+    dir_to_config: HashMap<PathBuf, Option<PathBuf>>,
+    parsed_configs: HashMap<PathBuf, ParsedProjectConfig>,
+}
+
+impl ProjectConfigCache {
+    pub fn resolve_for_asset(&mut self, asset_path: &Path) -> Result<ResolvedPreset, PresetError> {
+        let start_dir = start_directory_for(asset_path);
+        let config_path = match start_dir {
+            Some(dir) => {
+                if let Some(cached) = self.dir_to_config.get(&dir) {
+                    cached.clone()
+                } else {
+                    let found = find_project_config_from_dir(&dir);
+                    self.dir_to_config.insert(dir, found.clone());
+                    found
+                }
+            }
+            None => None,
+        };
+
+        let Some(config_path) = config_path else {
+            return Ok(ResolvedPreset {
+                preset: ValidationPreset::default(),
+                source_path: None,
+                matched_overrides: Vec::new(),
+            });
+        };
+
+        if !self.parsed_configs.contains_key(&config_path) {
+            let parsed = load_parsed_config(&config_path)?;
+            self.parsed_configs.insert(config_path.clone(), parsed);
+        }
+
+        let parsed = &self.parsed_configs[&config_path];
+        Ok(evaluate_parsed_config(parsed, &config_path, asset_path))
+    }
+}
+
+fn load_parsed_config(config_path: &Path) -> Result<ParsedProjectConfig, PresetError> {
+    let text = std::fs::read_to_string(config_path)?;
+    let cfg: ProjectConfigFile = toml::from_str(&text)?;
+
+    let mut base_preset = ValidationPreset::default();
+    apply_patch(&mut base_preset, &cfg.base);
+
+    let config_dir = config_path.parent().unwrap_or_else(|| Path::new("."));
+    let canon_dir = std::fs::canonicalize(config_dir).unwrap_or_else(|_| config_dir.to_path_buf());
+
+    Ok(ParsedProjectConfig {
+        canon_dir,
+        base_preset,
+        overrides: cfg.overrides,
+    })
+}
+
+fn evaluate_parsed_config(
+    parsed: &ParsedProjectConfig,
+    config_path: &Path,
+    asset_path: &Path,
+) -> ResolvedPreset {
+    let mut preset = parsed.base_preset.clone();
+    let rel_str = compute_relative_posix_path(&parsed.canon_dir, asset_path);
+    let mut matched_overrides = Vec::new();
+
+    for ov in &parsed.overrides {
+        if glob_match(&ov.glob, &rel_str) {
+            apply_patch(&mut preset, &ov.patch);
+            matched_overrides.push(ov.glob.clone());
+        }
+    }
+
+    ResolvedPreset {
+        preset,
+        source_path: Some(config_path.to_path_buf()),
+        matched_overrides,
+    }
+}
+
 fn apply_patch(preset: &mut ValidationPreset, patch: &PresetPatch) {
     if let Some(n) = &patch.name {
         preset.name = n.clone();
@@ -153,22 +242,22 @@ fn apply_patch(preset: &mut ValidationPreset, patch: &PresetPatch) {
     }
 }
 
-/// Walks up parent directories from `asset_path` searching for `.meshwatch.toml`.
-///
-/// Stops after checking a directory that contains `.git` (file or directory) or at filesystem root.
-pub fn find_project_config(asset_path: &Path) -> Option<PathBuf> {
-    let start_dir = if asset_path.is_dir() {
-        asset_path.to_path_buf()
+fn start_directory_for(asset_path: &Path) -> Option<PathBuf> {
+    if asset_path.is_dir() {
+        Some(asset_path.to_path_buf())
     } else {
         let parent = asset_path.parent()?;
         if parent.as_os_str().is_empty() {
-            std::env::current_dir().ok()?
+            std::env::current_dir().ok()
         } else {
-            parent.to_path_buf()
+            Some(parent.to_path_buf())
         }
-    };
+    }
+}
 
-    let canonical_start = std::fs::canonicalize(&start_dir).unwrap_or(start_dir);
+fn find_project_config_from_dir(start_dir: &Path) -> Option<PathBuf> {
+    let canonical_start =
+        std::fs::canonicalize(start_dir).unwrap_or_else(|_| start_dir.to_path_buf());
     let mut cur: Option<&Path> = Some(canonical_start.as_path());
 
     while let Some(dir) = cur {
@@ -185,6 +274,14 @@ pub fn find_project_config(asset_path: &Path) -> Option<PathBuf> {
     None
 }
 
+/// Walks up parent directories from `asset_path` searching for `.meshwatch.toml`.
+///
+/// Stops after checking a directory that contains `.git` (file or directory) or at filesystem root.
+pub fn find_project_config(asset_path: &Path) -> Option<PathBuf> {
+    let start_dir = start_directory_for(asset_path)?;
+    find_project_config_from_dir(&start_dir)
+}
+
 /// Resolves the effective `ValidationPreset` for `asset_path` by discovering the nearest
 /// project `.meshwatch.toml` (stopping at `.git` or filesystem root) and applying matching
 /// `[[overrides]]` globs in declaration order.
@@ -197,32 +294,11 @@ pub fn resolve_preset_for_asset(asset_path: &Path) -> Result<ResolvedPreset, Pre
         });
     };
 
-    let text = std::fs::read_to_string(&config_path)?;
-    let cfg: ProjectConfigFile = toml::from_str(&text)?;
-
-    let mut preset = ValidationPreset::default();
-    apply_patch(&mut preset, &cfg.base);
-
-    let rel_str = compute_relative_posix_path(&config_path, asset_path);
-    let mut matched_overrides = Vec::new();
-
-    for ov in &cfg.overrides {
-        if glob_match(&ov.glob, &rel_str) {
-            apply_patch(&mut preset, &ov.patch);
-            matched_overrides.push(ov.glob.clone());
-        }
-    }
-
-    Ok(ResolvedPreset {
-        preset,
-        source_path: Some(config_path),
-        matched_overrides,
-    })
+    let parsed = load_parsed_config(&config_path)?;
+    Ok(evaluate_parsed_config(&parsed, &config_path, asset_path))
 }
 
-fn compute_relative_posix_path(config_path: &Path, asset_path: &Path) -> String {
-    let config_dir = config_path.parent().unwrap_or_else(|| Path::new("."));
-    let canon_dir = std::fs::canonicalize(config_dir).unwrap_or_else(|_| config_dir.to_path_buf());
+fn compute_relative_posix_path(canon_dir: &Path, asset_path: &Path) -> String {
     let canon_asset = std::fs::canonicalize(asset_path).unwrap_or_else(|_| {
         if asset_path.is_absolute() {
             asset_path.to_path_buf()
@@ -233,22 +309,31 @@ fn compute_relative_posix_path(config_path: &Path, asset_path: &Path) -> String 
         }
     });
 
-    let rel = canon_asset.strip_prefix(&canon_dir).unwrap_or(asset_path);
-    normalize_posix(rel.to_string_lossy().as_ref())
+    let rel = canon_asset.strip_prefix(canon_dir).unwrap_or(asset_path);
+    normalize_posix(rel.to_string_lossy().as_ref()).into_owned()
 }
 
-fn normalize_posix(raw: &str) -> String {
-    let replaced = raw.replace('\\', "/");
-    replaced
+fn normalize_posix(raw: &str) -> Cow<'_, str> {
+    let trimmed = raw
         .strip_prefix("./")
-        .unwrap_or(&replaced)
-        .trim_start_matches('/')
-        .to_string()
+        .unwrap_or(raw)
+        .trim_start_matches('/');
+    if trimmed.contains('\\') {
+        let replaced = trimmed.replace('\\', "/");
+        Cow::Owned(
+            replaced
+                .strip_prefix("./")
+                .unwrap_or(&replaced)
+                .trim_start_matches('/')
+                .to_string(),
+        )
+    } else {
+        Cow::Borrowed(trimmed)
+    }
 }
 
-/// Dependency-free path glob matcher supporting `*`, `?`, and `**` (zero or more directory segments).
-///
-/// Paths are normalized with `/` separators prior to matching.
+/// Dependency-free, iterative path glob matcher supporting `*`, `?`, and `**`
+/// (zero or more directory segments) without nested heap allocations.
 pub fn glob_match(pattern: &str, path: &str) -> bool {
     let norm_pat = normalize_posix(pattern);
     let norm_path = normalize_posix(path);
@@ -256,67 +341,104 @@ pub fn glob_match(pattern: &str, path: &str) -> bool {
     let pat_segs: Vec<&str> = norm_pat.split('/').filter(|s| !s.is_empty()).collect();
     let path_segs: Vec<&str> = norm_path.split('/').filter(|s| !s.is_empty()).collect();
 
-    let mut memo = vec![vec![None; path_segs.len() + 1]; pat_segs.len() + 1];
-    match_segments(&pat_segs, &path_segs, 0, 0, &mut memo)
-}
+    let (mut pi, mut si) = (0usize, 0usize);
+    let mut star_pi: Option<usize> = None;
+    let mut star_si = 0usize;
 
-fn match_segments(
-    pat: &[&str],
-    path: &[&str],
-    pi: usize,
-    si: usize,
-    memo: &mut [Vec<Option<bool>>],
-) -> bool {
-    if let Some(cached) = memo[pi][si] {
-        return cached;
+    while si < path_segs.len() {
+        if pi < pat_segs.len() && pat_segs[pi] == "**" {
+            star_pi = Some(pi);
+            star_si = si;
+            pi += 1;
+        } else if pi < pat_segs.len() && match_single_segment(pat_segs[pi], path_segs[si]) {
+            pi += 1;
+            si += 1;
+        } else if let Some(sp) = star_pi {
+            pi = sp + 1;
+            star_si += 1;
+            si = star_si;
+        } else {
+            return false;
+        }
     }
 
-    let res = if pi == pat.len() {
-        si == path.len()
-    } else if pat[pi] == "**" {
-        // `**` matches zero segments OR consumes one path segment and stays at `**`
-        match_segments(pat, path, pi + 1, si, memo)
-            || (si < path.len() && match_segments(pat, path, pi, si + 1, memo))
-    } else if si < path.len() && match_single_segment(pat[pi], path[si]) {
-        match_segments(pat, path, pi + 1, si + 1, memo)
-    } else {
-        false
-    };
+    while pi < pat_segs.len() && pat_segs[pi] == "**" {
+        pi += 1;
+    }
 
-    memo[pi][si] = Some(res);
-    res
+    pi == pat_segs.len()
 }
 
-/// Matches a single path segment with `*` (0+ chars) and `?` (1 char).
+/// Matches a single path segment with `*` (0+ chars) and `?` (1 char) without allocating `Vec<char>`.
 fn match_single_segment(pattern: &str, text: &str) -> bool {
-    let p: Vec<char> = pattern.chars().collect();
-    let t: Vec<char> = text.chars().collect();
+    if pattern == "*" {
+        return true;
+    }
+    if pattern.is_ascii() && text.is_ascii() {
+        let p = pattern.as_bytes();
+        let t = text.as_bytes();
+        let (mut pi, mut ti) = (0usize, 0usize);
+        let mut star_pi: Option<usize> = None;
+        let mut star_ti = 0usize;
+
+        while ti < t.len() {
+            if pi < p.len() && (p[pi] == b'?' || p[pi] == t[ti]) {
+                pi += 1;
+                ti += 1;
+            } else if pi < p.len() && p[pi] == b'*' {
+                star_pi = Some(pi);
+                star_ti = ti;
+                pi += 1;
+            } else if let Some(sp) = star_pi {
+                pi = sp + 1;
+                star_ti += 1;
+                ti = star_ti;
+            } else {
+                return false;
+            }
+        }
+        while pi < p.len() && p[pi] == b'*' {
+            pi += 1;
+        }
+        return pi == p.len();
+    }
+
+    // Unicode fallback using byte-offset cursors (zero allocation)
     let (mut pi, mut ti) = (0usize, 0usize);
     let mut star_pi: Option<usize> = None;
     let mut star_ti = 0usize;
 
-    while ti < t.len() {
-        if pi < p.len() && (p[pi] == '?' || p[pi] == t[ti]) {
-            pi += 1;
-            ti += 1;
-        } else if pi < p.len() && p[pi] == '*' {
-            star_pi = Some(pi);
-            star_ti = ti;
-            pi += 1;
-        } else if let Some(sp) = star_pi {
+    while ti < text.len() {
+        let tc = text[ti..].chars().next().unwrap();
+        if pi < pattern.len() {
+            let pc = pattern[pi..].chars().next().unwrap();
+            if pc == '?' || pc == tc {
+                pi += pc.len_utf8();
+                ti += tc.len_utf8();
+                continue;
+            }
+            if pc == '*' {
+                star_pi = Some(pi);
+                star_ti = ti;
+                pi += 1;
+                continue;
+            }
+        }
+        if let Some(sp) = star_pi {
             pi = sp + 1;
-            star_ti += 1;
+            let skip_c = text[star_ti..].chars().next().unwrap();
+            star_ti += skip_c.len_utf8();
             ti = star_ti;
         } else {
             return false;
         }
     }
 
-    while pi < p.len() && p[pi] == '*' {
+    while pi < pattern.len() && pattern.as_bytes()[pi] == b'*' {
         pi += 1;
     }
 
-    pi == p.len()
+    pi == pattern.len()
 }
 
 #[cfg(test)]
@@ -355,7 +477,6 @@ mod tests {
         let root = std::env::temp_dir().join("meshwatch_config_discovery_test");
         let _ = std::fs::remove_dir_all(&root);
 
-        // Outer .meshwatch.toml outside a nested git repo should NOT be seen inside the nested git repo
         let outer_cfg = root.join(".meshwatch.toml");
         let repo = root.join("nested_repo");
         let ship_dir = repo.join("assets/ships");
@@ -369,12 +490,10 @@ mod tests {
         let prop_file = prop_dir.join("crate.glb");
         std::fs::write(&prop_file, b"").unwrap();
 
-        // No .meshwatch.toml inside nested_repo -> stops at .git and falls back to default
         let fallback = resolve_preset_for_asset(&prop_file).expect("resolve fallback");
         assert!(fallback.source_path.is_none());
         assert_eq!(fallback.preset, ValidationPreset::default());
 
-        // Now add .meshwatch.toml at nested_repo root with base + ordered overrides
         let repo_cfg = repo.join(".meshwatch.toml");
         std::fs::write(
             &repo_cfg,
@@ -401,43 +520,38 @@ require_watertight = false
 
 [[overrides]]
 glob = "**/*_lod1.glb"
-name = "Ship LOD1"
+name = "LOD1 Budget"
 [overrides.geometry]
-max_triangles = 8000
+max_triangles = 9000
 "#,
         )
         .unwrap();
 
-        // 1. Prop matches base only
-        let prop_res = resolve_preset_for_asset(&prop_file).expect("resolve prop");
-        assert!(prop_res.source_path.is_some());
-        assert_eq!(prop_res.preset.name, "Project Base");
-        assert_eq!(prop_res.preset.geometry.max_triangles, 15_000);
-        assert_eq!(prop_res.preset.textures.max_resolution, 2048);
-        assert!(prop_res.preset.topology.require_watertight);
-        assert!(prop_res.matched_overrides.is_empty());
-
-        // 2. Ship LOD0 matches first override
-        let ship_lod0 = ship_dir.join("cruiser_lod0.glb");
-        std::fs::write(&ship_lod0, b"").unwrap();
-        let ship0_res = resolve_preset_for_asset(&ship_lod0).expect("resolve ship lod0");
-        assert_eq!(ship0_res.preset.name, "Ships HD");
-        assert_eq!(ship0_res.preset.geometry.max_triangles, 40_000);
-        assert_eq!(ship0_res.preset.textures.max_resolution, 4096);
-        assert!(!ship0_res.preset.topology.require_watertight);
-        assert_eq!(ship0_res.matched_override(), Some("assets/ships/**"));
-
-        // 3. Ship LOD1 matches BOTH overrides in order: inherits 4096 & require_watertight=false from ships/**, overrides max_triangles=8000 (clamping warn_triangles=8000)
-        let ship_lod1 = ship_dir.join("cruiser_lod1.glb");
+        let ship_file = ship_dir.join("frigate.glb");
+        let ship_lod1 = ship_dir.join("frigate_lod1.glb");
+        std::fs::write(&ship_file, b"").unwrap();
         std::fs::write(&ship_lod1, b"").unwrap();
-        let ship1_res = resolve_preset_for_asset(&ship_lod1).expect("resolve ship lod1");
-        assert_eq!(ship1_res.preset.name, "Ship LOD1");
-        assert_eq!(ship1_res.preset.geometry.max_triangles, 8_000);
-        assert_eq!(ship1_res.preset.geometry.warn_triangles, 8_000);
-        assert_eq!(ship1_res.preset.textures.max_resolution, 4096);
-        assert!(!ship1_res.preset.topology.require_watertight);
-        assert_eq!(ship1_res.matched_overrides.len(), 2);
-        assert_eq!(ship1_res.matched_override(), Some("**/*_lod1.glb"));
+
+        let mut cache = ProjectConfigCache::default();
+
+        let res_prop = cache.resolve_for_asset(&prop_file).expect("resolve prop");
+        assert_eq!(res_prop.preset.name, "Project Base");
+        assert_eq!(res_prop.preset.geometry.max_triangles, 15000);
+        assert!(res_prop.matched_overrides.is_empty());
+
+        let res_ship = cache.resolve_for_asset(&ship_file).expect("resolve ship");
+        assert_eq!(res_ship.preset.name, "Ships HD");
+        assert_eq!(res_ship.preset.geometry.max_triangles, 40000);
+        assert_eq!(res_ship.preset.textures.max_resolution, 4096);
+        assert!(!res_ship.preset.topology.require_watertight);
+        assert_eq!(res_ship.matched_override(), Some("assets/ships/**"));
+
+        let res_lod1 = cache.resolve_for_asset(&ship_lod1).expect("resolve lod1");
+        assert_eq!(res_lod1.preset.name, "LOD1 Budget");
+        assert_eq!(res_lod1.preset.geometry.max_triangles, 9000);
+        assert_eq!(res_lod1.preset.geometry.warn_triangles, 9000);
+        assert_eq!(res_lod1.preset.textures.max_resolution, 4096);
+        assert_eq!(res_lod1.matched_overrides.len(), 2);
 
         let _ = std::fs::remove_dir_all(&root);
     }

@@ -34,22 +34,22 @@ pub struct AnimationClip {
     pub channels: Vec<AnimationChannel>,
 }
 
-/// Scene hierarchy node with rest-pose TRS transform.
+/// Scene hierarchy node with pre-normalized rest-pose TRS transform.
 #[derive(Debug, Clone)]
 pub struct SceneNode {
     pub index: usize,
     pub name: Option<String>,
     pub parent: Option<usize>,
-    pub rest_translation: [f32; 3],
-    pub rest_rotation: [f32; 4],
-    pub rest_scale: [f32; 3],
+    pub rest_translation: Vec3,
+    pub rest_rotation: Quat,
+    pub rest_scale: Vec3,
 }
 
-/// Parsed glTF skin (joints + inverse bind matrices).
+/// Parsed glTF skin (joints + pre-parsed inverse bind matrices).
 #[derive(Debug, Clone)]
 pub struct SkinData {
     pub joints: Vec<usize>,
-    pub inverse_bind_matrices: Vec<[[f32; 4]; 4]>,
+    pub inverse_bind_matrices: Vec<Mat4>,
 }
 
 /// Per-primitive binding for evaluating node/skin animation without modifying static assets.
@@ -60,6 +60,19 @@ pub struct PrimitiveAnimationBinding {
     pub local_vertices: Vec<Vertex>,
     pub joints: Vec<[u16; 4]>,
     pub weights: Vec<[f32; 4]>,
+}
+
+/// Reusable scratch buffers for zero-allocation per-frame animation evaluation & skinning.
+#[derive(Debug, Default)]
+pub struct AnimationScratch {
+    translations: Vec<Vec3>,
+    rotations: Vec<Quat>,
+    scales: Vec<Vec3>,
+    locals: Vec<Mat4>,
+    worlds: Vec<Mat4>,
+    computed: Vec<bool>,
+    skin_matrices: Vec<Vec<Mat4>>,
+    pub output_vertices: Vec<Vec<Vertex>>,
 }
 
 /// Complete animation & skinning data attached to an animated `LoadedAsset`.
@@ -73,24 +86,26 @@ pub struct AnimationData {
 }
 
 impl AnimationData {
-    /// Evaluates world-space transform matrices for every scene node at `time` seconds in `clip_index`.
-    pub fn evaluate_world_transforms(&self, clip_index: usize, time: f32) -> Vec<Mat4> {
+    /// Evaluates world-space transform matrices for every scene node into `scratch.worlds`.
+    fn evaluate_world_transforms_into(
+        &self,
+        clip_index: usize,
+        time: f32,
+        scratch: &mut AnimationScratch,
+    ) {
         let count = self.nodes.len();
-        let mut translations: Vec<Vec3> = self
-            .nodes
-            .iter()
-            .map(|n| Vec3::from_array(n.rest_translation))
-            .collect();
-        let mut rotations: Vec<Quat> = self
-            .nodes
-            .iter()
-            .map(|n| Quat::from_array(n.rest_rotation).normalize())
-            .collect();
-        let mut scales: Vec<Vec3> = self
-            .nodes
-            .iter()
-            .map(|n| Vec3::from_array(n.rest_scale))
-            .collect();
+        scratch.translations.clear();
+        scratch.rotations.clear();
+        scratch.scales.clear();
+        scratch.translations.reserve(count);
+        scratch.rotations.reserve(count);
+        scratch.scales.reserve(count);
+
+        for n in &self.nodes {
+            scratch.translations.push(n.rest_translation);
+            scratch.rotations.push(n.rest_rotation);
+            scratch.scales.push(n.rest_scale);
+        }
 
         if let Some(clip) = self.clips.get(clip_index) {
             let t = if clip.duration > 0.0 {
@@ -106,35 +121,171 @@ impl AnimationData {
                 match &ch.property {
                     ChannelProperty::Translation(vals) => {
                         if let Some(v) = sample_vec3(&ch.times, vals, ch.interpolation, t) {
-                            translations[ch.target_node] = v;
+                            scratch.translations[ch.target_node] = v;
                         }
                     }
                     ChannelProperty::Rotation(vals) => {
                         if let Some(q) = sample_quat(&ch.times, vals, ch.interpolation, t) {
-                            rotations[ch.target_node] = q;
+                            scratch.rotations[ch.target_node] = q;
                         }
                     }
                     ChannelProperty::Scale(vals) => {
                         if let Some(v) = sample_vec3(&ch.times, vals, ch.interpolation, t) {
-                            scales[ch.target_node] = v;
+                            scratch.scales[ch.target_node] = v;
                         }
                     }
                 }
             }
         }
 
-        let locals: Vec<Mat4> = (0..count)
-            .map(|i| {
-                Mat4::from_scale_rotation_translation(scales[i], rotations[i], translations[i])
-            })
-            .collect();
-
-        let mut worlds = vec![Mat4::IDENTITY; count];
-        let mut computed = vec![false; count];
-        for idx in 0..count {
-            resolve_world_matrix(idx, &self.nodes, &locals, &mut worlds, &mut computed);
+        scratch.locals.clear();
+        scratch.locals.reserve(count);
+        for i in 0..count {
+            scratch.locals.push(Mat4::from_scale_rotation_translation(
+                scratch.scales[i],
+                scratch.rotations[i],
+                scratch.translations[i],
+            ));
         }
-        worlds
+
+        scratch.worlds.resize(count, Mat4::IDENTITY);
+        scratch.computed.clear();
+        scratch.computed.resize(count, false);
+
+        for idx in 0..count {
+            resolve_world_matrix(
+                idx,
+                &self.nodes,
+                &scratch.locals,
+                &mut scratch.worlds,
+                &mut scratch.computed,
+            );
+        }
+    }
+
+    /// Evaluates world-space transform matrices for every scene node at `time` seconds in `clip_index`.
+    pub fn evaluate_world_transforms(&self, clip_index: usize, time: f32) -> Vec<Mat4> {
+        let mut scratch = AnimationScratch::default();
+        self.evaluate_world_transforms_into(clip_index, time, &mut scratch);
+        scratch.worlds
+    }
+
+    /// Evaluates animated world-space vertices into `scratch.output_vertices` with zero steady-state allocations.
+    pub fn compute_animated_vertices_into(
+        &self,
+        clip_index: usize,
+        time: f32,
+        primitives: &[MeshPrimitive],
+        scratch: &mut AnimationScratch,
+    ) {
+        self.evaluate_world_transforms_into(clip_index, time, scratch);
+
+        // Precompute skin joint matrices per skin into reusable buffers
+        if scratch.skin_matrices.len() < self.skins.len() {
+            scratch
+                .skin_matrices
+                .resize_with(self.skins.len(), Vec::new);
+        }
+        for (skin_idx, skin) in self.skins.iter().enumerate() {
+            let mats = &mut scratch.skin_matrices[skin_idx];
+            mats.clear();
+            mats.reserve(skin.joints.len());
+            for (j_idx, &node_idx) in skin.joints.iter().enumerate() {
+                let joint_world = scratch
+                    .worlds
+                    .get(node_idx)
+                    .copied()
+                    .unwrap_or(Mat4::IDENTITY);
+                let inv_bind = skin
+                    .inverse_bind_matrices
+                    .get(j_idx)
+                    .copied()
+                    .unwrap_or(Mat4::IDENTITY);
+                mats.push(joint_world * inv_bind);
+            }
+        }
+
+        if scratch.output_vertices.len() != primitives.len() {
+            scratch
+                .output_vertices
+                .resize_with(primitives.len(), Vec::new);
+        }
+
+        for (prim_idx, prim) in primitives.iter().enumerate() {
+            let out = &mut scratch.output_vertices[prim_idx];
+            out.clear();
+
+            let Some(Some(binding)) = self.bindings.get(prim_idx) else {
+                out.extend_from_slice(&prim.vertices);
+                continue;
+            };
+
+            let v_len = binding.local_vertices.len();
+            out.reserve(v_len);
+
+            if let Some(skin_idx) = binding.skin_index
+                && let Some(joint_mats) = scratch.skin_matrices.get(skin_idx)
+                && !joint_mats.is_empty()
+                && binding.joints.len() == v_len
+                && binding.weights.len() == v_len
+            {
+                let fallback_world = scratch
+                    .worlds
+                    .get(binding.node_index)
+                    .copied()
+                    .unwrap_or(Mat4::IDENTITY);
+
+                for ((v, &j), &w) in binding
+                    .local_vertices
+                    .iter()
+                    .zip(binding.joints.iter())
+                    .zip(binding.weights.iter())
+                {
+                    let w_sum = w[0] + w[1] + w[2] + w[3];
+                    let skin_mat = if w_sum > 1e-6 {
+                        let inv_sum = 1.0 / w_sum;
+                        let mut acc = Mat4::ZERO;
+                        for k in 0..4 {
+                            let wk = w[k] * inv_sum;
+                            if wk > 0.0
+                                && let Some(&jm) = joint_mats.get(j[k] as usize)
+                            {
+                                acc += jm * wk;
+                            }
+                        }
+                        acc
+                    } else {
+                        fallback_world
+                    };
+                    out.push(transform_vertex_fast(v, skin_mat));
+                }
+                continue;
+            }
+
+            let world = scratch
+                .worlds
+                .get(binding.node_index)
+                .copied()
+                .unwrap_or(Mat4::IDENTITY);
+            let linear = Mat3::from_mat4(world);
+            let normal_mat = cofactor_normal_matrix(linear);
+
+            for v in &binding.local_vertices {
+                let pos = world.transform_point3(Vec3::from_array(v.position));
+                let norm = (normal_mat * Vec3::from_array(v.normal))
+                    .try_normalize()
+                    .unwrap_or(Vec3::Y);
+                let tan_dir = (linear * Vec3::new(v.tangent[0], v.tangent[1], v.tangent[2]))
+                    .try_normalize()
+                    .unwrap_or(Vec3::X);
+                out.push(Vertex {
+                    position: pos.to_array(),
+                    normal: norm.to_array(),
+                    tangent: [tan_dir.x, tan_dir.y, tan_dir.z, v.tangent[3]],
+                    uv: v.uv,
+                });
+            }
+        }
     }
 
     /// Computes animated world-space vertex buffers for all primitives at `time` seconds.
@@ -144,118 +295,37 @@ impl AnimationData {
         time: f32,
         primitives: &[MeshPrimitive],
     ) -> Vec<Vec<Vertex>> {
-        let worlds = self.evaluate_world_transforms(clip_index, time);
-
-        // Precompute skin joint matrices per skin
-        let skin_matrices: Vec<Vec<Mat4>> = self
-            .skins
-            .iter()
-            .map(|skin| {
-                skin.joints
-                    .iter()
-                    .enumerate()
-                    .map(|(j_idx, &node_idx)| {
-                        let joint_world = worlds.get(node_idx).copied().unwrap_or(Mat4::IDENTITY);
-                        let inv_bind = skin
-                            .inverse_bind_matrices
-                            .get(j_idx)
-                            .map(Mat4::from_cols_array_2d)
-                            .unwrap_or(Mat4::IDENTITY);
-                        joint_world * inv_bind
-                    })
-                    .collect()
-            })
-            .collect();
-
-        primitives
-            .iter()
-            .enumerate()
-            .map(|(prim_idx, prim)| {
-                let Some(Some(binding)) = self.bindings.get(prim_idx) else {
-                    return prim.vertices.clone();
-                };
-
-                if let Some(skin_idx) = binding.skin_index
-                    && let Some(joint_mats) = skin_matrices.get(skin_idx)
-                    && !joint_mats.is_empty()
-                    && binding.joints.len() == binding.local_vertices.len()
-                    && binding.weights.len() == binding.local_vertices.len()
-                {
-                    return binding
-                        .local_vertices
-                        .iter()
-                        .enumerate()
-                        .map(|(vi, v)| {
-                            let j = binding.joints[vi];
-                            let w = binding.weights[vi];
-                            let w_sum = w[0] + w[1] + w[2] + w[3];
-                            let skin_mat = if w_sum > 1e-6 {
-                                let mut acc = Mat4::ZERO;
-                                for k in 0..4 {
-                                    let wk = w[k] / w_sum;
-                                    if wk > 0.0
-                                        && let Some(&jm) = joint_mats.get(j[k] as usize)
-                                    {
-                                        acc += jm * wk;
-                                    }
-                                }
-                                acc
-                            } else {
-                                worlds
-                                    .get(binding.node_index)
-                                    .copied()
-                                    .unwrap_or(Mat4::IDENTITY)
-                            };
-                            transform_vertex(v, skin_mat)
-                        })
-                        .collect();
-                }
-
-                let world = worlds
-                    .get(binding.node_index)
-                    .copied()
-                    .unwrap_or(Mat4::IDENTITY);
-                let linear = Mat3::from_mat4(world);
-                let det = linear.determinant();
-                let normal_mat = if det.abs() > 1e-8 {
-                    linear.inverse().transpose()
-                } else {
-                    Mat3::IDENTITY
-                };
-
-                binding
-                    .local_vertices
-                    .iter()
-                    .map(|v| {
-                        let pos = world.transform_point3(Vec3::from_array(v.position));
-                        let norm = (normal_mat * Vec3::from_array(v.normal))
-                            .try_normalize()
-                            .unwrap_or(Vec3::Y);
-                        let tan_dir = (linear
-                            * Vec3::new(v.tangent[0], v.tangent[1], v.tangent[2]))
-                        .try_normalize()
-                        .unwrap_or(Vec3::X);
-                        Vertex {
-                            position: pos.to_array(),
-                            normal: norm.to_array(),
-                            tangent: [tan_dir.x, tan_dir.y, tan_dir.z, v.tangent[3]],
-                            uv: v.uv,
-                        }
-                    })
-                    .collect()
-            })
-            .collect()
+        let mut scratch = AnimationScratch::default();
+        self.compute_animated_vertices_into(clip_index, time, primitives, &mut scratch);
+        scratch.output_vertices
     }
 }
 
-fn transform_vertex(v: &Vertex, mat: Mat4) -> Vertex {
-    let linear = Mat3::from_mat4(mat);
-    let det = linear.determinant();
-    let normal_mat = if det.abs() > 1e-8 {
-        linear.inverse().transpose()
+/// Computes the signed cofactor matrix of `linear` (equals `|det| * linear^-T`), avoiding full
+/// matrix inversion and division when the resulting normal is normalized immediately after.
+#[inline(always)]
+fn cofactor_normal_matrix(linear: Mat3) -> Mat3 {
+    let c0 = linear.x_axis;
+    let c1 = linear.y_axis;
+    let c2 = linear.z_axis;
+    let r0 = c1.cross(c2);
+    let r1 = c2.cross(c0);
+    let r2 = c0.cross(c1);
+    let det = c0.dot(r0);
+    if det.abs() <= 1e-8 {
+        return Mat3::IDENTITY;
+    }
+    if det < 0.0 {
+        Mat3::from_cols(-r0, -r1, -r2)
     } else {
-        Mat3::IDENTITY
-    };
+        Mat3::from_cols(r0, r1, r2)
+    }
+}
+
+#[inline(always)]
+fn transform_vertex_fast(v: &Vertex, mat: Mat4) -> Vertex {
+    let linear = Mat3::from_mat4(mat);
+    let normal_mat = cofactor_normal_matrix(linear);
     let pos = mat.transform_point3(Vec3::from_array(v.position));
     let norm = (normal_mat * Vec3::from_array(v.normal))
         .try_normalize()

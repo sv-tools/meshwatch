@@ -1,7 +1,7 @@
 use crate::camera::OrbitCamera;
 use bytemuck::{Pod, Zeroable};
 use egui_wgpu::ScreenDescriptor;
-use mw_core::{BoundingBox, LoadedAsset, MaterialInfo, TextureData, Vertex};
+use mw_core::{BoundingBox, FxBuildHasher, LoadedAsset, MaterialInfo, TextureData, Vertex};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use wgpu::util::DeviceExt;
@@ -255,15 +255,6 @@ pub enum SceneLayout {
         right_tab_id: u64,
         viewport: [f32; 4],
     },
-}
-
-#[repr(C)]
-#[derive(Clone, Copy, Pod, Zeroable)]
-struct GpuVertex {
-    position: [f32; 3],
-    normal: [f32; 3],
-    tangent: [f32; 4],
-    uv: [f32; 2],
 }
 
 #[repr(C)]
@@ -632,31 +623,17 @@ impl Renderer {
     }
 
     /// Uploads a loaded asset's geometry, materials, textures, wireframe, and open edges for a tab.
+    ///
+    /// Each texture is uploaded **once** with `Rgba8UnormSrgb` in `view_formats` so both linear
+    /// and sRGB views alias the exact same GPU memory (halving VRAM and upload bandwidth).
     pub fn upload_asset(&mut self, tab_id: u64, asset: &LoadedAsset) {
-        let srgb_views: Vec<wgpu::TextureView> = asset
-            .textures
-            .iter()
-            .map(|t| {
-                upload_texture(
-                    &self.device,
-                    &self.queue,
-                    t,
-                    wgpu::TextureFormat::Rgba8UnormSrgb,
-                )
-            })
-            .collect();
-        let linear_views: Vec<wgpu::TextureView> = asset
-            .textures
-            .iter()
-            .map(|t| {
-                upload_texture(
-                    &self.device,
-                    &self.queue,
-                    t,
-                    wgpu::TextureFormat::Rgba8Unorm,
-                )
-            })
-            .collect();
+        let mut srgb_views: Vec<wgpu::TextureView> = Vec::with_capacity(asset.textures.len());
+        let mut linear_views: Vec<wgpu::TextureView> = Vec::with_capacity(asset.textures.len());
+        for t in &asset.textures {
+            let (linear, srgb) = upload_texture_shared_views(&self.device, &self.queue, t);
+            linear_views.push(linear);
+            srgb_views.push(srgb);
+        }
 
         let mut material_bind_groups = Vec::with_capacity(asset.materials.len() + 1);
         for mat in &asset.materials {
@@ -675,26 +652,29 @@ impl Renderer {
             &linear_views,
         ));
 
+        let total_tris: usize = asset.primitives.iter().map(|p| p.indices.len() / 3).sum();
+        let max_prim_tris: usize = asset
+            .primitives
+            .iter()
+            .map(|p| p.indices.len() / 3)
+            .max()
+            .unwrap_or(0);
+
         let mut primitives = Vec::with_capacity(asset.primitives.len());
-        let mut wire_verts = Vec::new();
+        let mut wire_verts = Vec::with_capacity(total_tris.saturating_mul(3));
+        let mut seen_edges: HashSet<u64, FxBuildHasher> = HashSet::with_capacity_and_hasher(
+            max_prim_tris.saturating_mul(3) / 2 + 16,
+            FxBuildHasher::default(),
+        );
+        let wire_color = [0.22, 0.85, 0.96, 0.72];
 
         for prim in &asset.primitives {
-            let gpu_verts: Vec<GpuVertex> = prim
-                .vertices
-                .iter()
-                .map(|v| GpuVertex {
-                    position: v.position,
-                    normal: v.normal,
-                    tangent: v.tangent,
-                    uv: v.uv,
-                })
-                .collect();
-
+            // `mw_core::Vertex` is `#[repr(C)]` + `Pod` — zero-copy GPU upload directly.
             let vertex_buffer = self
                 .device
                 .create_buffer_init(&wgpu::util::BufferInitDescriptor {
                     label: Some("mesh-vb"),
-                    contents: bytemuck::cast_slice(&gpu_verts),
+                    contents: bytemuck::cast_slice(&prim.vertices),
                     usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
                 });
             let index_buffer = self
@@ -714,19 +694,19 @@ impl Renderer {
 
             primitives.push(GpuPrimitive {
                 vertex_buffer,
-                vertex_count: gpu_verts.len(),
+                vertex_count: prim.vertices.len(),
                 index_buffer,
                 index_count: prim.indices.len() as u32,
                 material_slot,
                 double_sided,
             });
 
-            // Collect deduplicated triangle wireframe edges for this primitive
-            let mut seen_edges = HashSet::new();
-            let wire_color = [0.22, 0.85, 0.96, 0.72];
+            // Deduplicate triangle wireframe edges with packed u64 keys + FxHash
+            seen_edges.clear();
             for tri in prim.indices.as_chunks::<3>().0 {
                 for (a, b) in [(tri[0], tri[1]), (tri[1], tri[2]), (tri[2], tri[0])] {
-                    let key = if a < b { (a, b) } else { (b, a) };
+                    let (lo, hi) = if a < b { (a, b) } else { (b, a) };
+                    let key = ((lo as u64) << 32) | (hi as u64);
                     if seen_edges.insert(key)
                         && let (Some(va), Some(vb)) =
                             (prim.vertices.get(a as usize), prim.vertices.get(b as usize))
@@ -850,7 +830,7 @@ impl Renderer {
         );
     }
 
-    /// Streams updated animated vertices into an existing tab's GPU vertex buffers without reallocation.
+    /// Streams updated animated vertices into an existing tab's GPU vertex buffers with zero allocation.
     pub fn update_animated_geometry(&mut self, tab_id: u64, animated_vertices: &[Vec<Vertex>]) {
         let Some(scene) = self.scenes.get(&tab_id) else {
             return;
@@ -859,17 +839,8 @@ impl Renderer {
             if verts.len() != prim.vertex_count {
                 continue;
             }
-            let gpu_verts: Vec<GpuVertex> = verts
-                .iter()
-                .map(|v| GpuVertex {
-                    position: v.position,
-                    normal: v.normal,
-                    tangent: v.tangent,
-                    uv: v.uv,
-                })
-                .collect();
             self.queue
-                .write_buffer(&prim.vertex_buffer, 0, bytemuck::cast_slice(&gpu_verts));
+                .write_buffer(&prim.vertex_buffer, 0, bytemuck::cast_slice(verts));
         }
     }
 
@@ -1000,26 +971,24 @@ impl Renderer {
                     .update_texture(&self.device, &self.queue, id, image_delta);
             }
         }
-        let textures_to_free: Vec<_> = egui_output.textures_delta.free.drain().collect();
-
         let output = match self.surface.get_current_texture() {
             wgpu::CurrentSurfaceTexture::Success(tex)
             | wgpu::CurrentSurfaceTexture::Suboptimal(tex) => tex,
             wgpu::CurrentSurfaceTexture::Timeout | wgpu::CurrentSurfaceTexture::Occluded => {
-                for id in textures_to_free {
+                for id in egui_output.textures_delta.free.drain() {
                     self.egui_renderer.free_texture(&id);
                 }
                 return Ok(());
             }
             wgpu::CurrentSurfaceTexture::Outdated | wgpu::CurrentSurfaceTexture::Lost => {
                 self.surface.configure(&self.device, &self.config);
-                for id in textures_to_free {
+                for id in egui_output.textures_delta.free.drain() {
                     self.egui_renderer.free_texture(&id);
                 }
                 return Ok(());
             }
             wgpu::CurrentSurfaceTexture::Validation => {
-                for id in textures_to_free {
+                for id in egui_output.textures_delta.free.drain() {
                     self.egui_renderer.free_texture(&id);
                 }
                 return Err("wgpu surface validation error".to_string());
@@ -1066,8 +1035,8 @@ impl Renderer {
 
         self.encode_egui_pass(&mut encoder, &view, &paint_jobs, &screen_descriptor);
 
-        for id in &textures_to_free {
-            self.egui_renderer.free_texture(id);
+        for id in egui_output.textures_delta.free.drain() {
+            self.egui_renderer.free_texture(&id);
         }
 
         self.queue.submit(std::iter::once(encoder.finish()));
@@ -1207,17 +1176,26 @@ impl Renderer {
             self.config.format,
             wgpu::TextureFormat::Bgra8Unorm | wgpu::TextureFormat::Bgra8UnormSrgb
         );
-        let mut rgba = Vec::with_capacity((width as usize) * (height as usize) * 4);
-        for row in 0..(height as usize) {
+        let row_bytes = unpadded_bpr as usize;
+        let mut rgba = vec![255u8; row_bytes * (height as usize)];
+        for (row, dst_row) in rgba.chunks_exact_mut(row_bytes).enumerate() {
             let start = row * (padded_bpr as usize);
-            let row_slice = &mapped[start..start + (unpadded_bpr as usize)];
+            let src_row = &mapped[start..start + row_bytes];
             if is_bgra {
-                for px in row_slice.as_chunks::<4>().0 {
-                    rgba.extend_from_slice(&[px[2], px[1], px[0], 255]);
+                for (dst, src) in dst_row
+                    .as_chunks_mut::<4>()
+                    .0
+                    .iter_mut()
+                    .zip(src_row.as_chunks::<4>().0.iter())
+                {
+                    dst[0] = src[2];
+                    dst[1] = src[1];
+                    dst[2] = src[0];
                 }
             } else {
-                for px in row_slice.as_chunks::<4>().0 {
-                    rgba.extend_from_slice(&[px[0], px[1], px[2], 255]);
+                dst_row.copy_from_slice(src_row);
+                for dst in dst_row.as_chunks_mut::<4>().0 {
+                    dst[3] = 255;
                 }
             }
         }
@@ -1352,50 +1330,58 @@ impl Renderer {
 
         if let Some(scene) = tab_id.and_then(|id| self.scenes.get(&id)) {
             let force_double_sided = settings.render_mode == RenderMode::Backfaces;
+            let mut bound_double_sided: Option<bool> = None;
+            let mut camera_bound = false;
             for prim in &scene.primitives {
-                let pipeline = if prim.double_sided || force_double_sided {
-                    &self.mesh_pipeline_double_sided
-                } else {
-                    &self.mesh_pipeline_culled
-                };
-                pass.set_pipeline(pipeline);
-                pass.set_bind_group(0, &self.camera_bind_group, &[]);
+                let want_ds = prim.double_sided || force_double_sided;
+                if bound_double_sided != Some(want_ds) {
+                    let pipeline = if want_ds {
+                        &self.mesh_pipeline_double_sided
+                    } else {
+                        &self.mesh_pipeline_culled
+                    };
+                    pass.set_pipeline(pipeline);
+                    bound_double_sided = Some(want_ds);
+                }
+                if !camera_bound {
+                    pass.set_bind_group(0, &self.camera_bind_group, &[]);
+                    camera_bound = true;
+                }
                 pass.set_bind_group(1, &scene.material_bind_groups[prim.material_slot], &[]);
                 pass.set_vertex_buffer(0, prim.vertex_buffer.slice(..));
                 pass.set_index_buffer(prim.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
                 pass.draw_indexed(0..prim.index_count, 0, 0..1);
             }
 
+            let mut overlay_bound = false;
+            let mut draw_overlay = |buf: &wgpu::Buffer, count: u32| {
+                if !overlay_bound {
+                    pass.set_pipeline(&self.line_pipeline);
+                    pass.set_bind_group(0, &self.overlay_bind_group, &[]);
+                    overlay_bound = true;
+                }
+                pass.set_vertex_buffer(0, buf.slice(..));
+                pass.draw(0..count, 0..1);
+            };
+
             if settings.show_wireframe
                 && let Some((buf, count)) = &scene.wireframe_buffer
             {
-                pass.set_pipeline(&self.line_pipeline);
-                pass.set_bind_group(0, &self.overlay_bind_group, &[]);
-                pass.set_vertex_buffer(0, buf.slice(..));
-                pass.draw(0..*count, 0..1);
+                draw_overlay(buf, *count);
             }
 
             if settings.show_bounds
                 && let Some((buf, count)) = &scene.bounds_buffer
             {
-                pass.set_pipeline(&self.line_pipeline);
-                pass.set_bind_group(0, &self.overlay_bind_group, &[]);
-                pass.set_vertex_buffer(0, buf.slice(..));
-                pass.draw(0..*count, 0..1);
+                draw_overlay(buf, *count);
             }
 
             if settings.show_open_edges {
                 if let Some((buf, count)) = &scene.open_edges_buffer {
-                    pass.set_pipeline(&self.line_pipeline);
-                    pass.set_bind_group(0, &self.overlay_bind_group, &[]);
-                    pass.set_vertex_buffer(0, buf.slice(..));
-                    pass.draw(0..*count, 0..1);
+                    draw_overlay(buf, *count);
                 }
                 if let Some((buf, count)) = &scene.non_manifold_edges_buffer {
-                    pass.set_pipeline(&self.line_pipeline);
-                    pass.set_bind_group(0, &self.overlay_bind_group, &[]);
-                    pass.set_vertex_buffer(0, buf.slice(..));
-                    pass.draw(0..*count, 0..1);
+                    draw_overlay(buf, *count);
                 }
             }
         }
@@ -1517,12 +1503,13 @@ fn create_solid_texture(
     texture.create_view(&wgpu::TextureViewDescriptor::default())
 }
 
-fn upload_texture(
+/// Uploads a texture once and returns both Linear (`Rgba8Unorm`) and sRGB (`Rgba8UnormSrgb`)
+/// views aliasing the same underlying GPU texture allocation.
+fn upload_texture_shared_views(
     device: &wgpu::Device,
     queue: &wgpu::Queue,
     tex: &TextureData,
-    format: wgpu::TextureFormat,
-) -> wgpu::TextureView {
+) -> (wgpu::TextureView, wgpu::TextureView) {
     let size = wgpu::Extent3d {
         width: tex.width.max(1),
         height: tex.height.max(1),
@@ -1534,9 +1521,9 @@ fn upload_texture(
         mip_level_count: 1,
         sample_count: 1,
         dimension: wgpu::TextureDimension::D2,
-        format,
+        format: wgpu::TextureFormat::Rgba8Unorm,
         usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
-        view_formats: &[],
+        view_formats: &[wgpu::TextureFormat::Rgba8UnormSrgb],
     });
     queue.write_texture(
         wgpu::TexelCopyTextureInfo {
@@ -1553,7 +1540,15 @@ fn upload_texture(
         },
         size,
     );
-    texture.create_view(&wgpu::TextureViewDescriptor::default())
+    let linear_view = texture.create_view(&wgpu::TextureViewDescriptor {
+        format: Some(wgpu::TextureFormat::Rgba8Unorm),
+        ..Default::default()
+    });
+    let srgb_view = texture.create_view(&wgpu::TextureViewDescriptor {
+        format: Some(wgpu::TextureFormat::Rgba8UnormSrgb),
+        ..Default::default()
+    });
+    (linear_view, srgb_view)
 }
 
 fn create_mesh_pipeline(
@@ -1564,7 +1559,7 @@ fn create_mesh_pipeline(
     cull_mode: Option<wgpu::Face>,
 ) -> wgpu::RenderPipeline {
     let vertex_layout = wgpu::VertexBufferLayout {
-        array_stride: std::mem::size_of::<GpuVertex>() as wgpu::BufferAddress,
+        array_stride: std::mem::size_of::<Vertex>() as wgpu::BufferAddress,
         step_mode: wgpu::VertexStepMode::Vertex,
         attributes: &[
             wgpu::VertexAttribute {

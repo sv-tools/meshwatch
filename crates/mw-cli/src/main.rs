@@ -1,7 +1,7 @@
 use clap::{Parser, Subcommand};
 use mw_core::{
-    CheckStatus, ResolvedPreset, ValidationPreset, export_asset, format_bytes, load_asset,
-    resolve_preset_for_asset, validate_asset,
+    CheckStatus, ProjectConfigCache, ResolvedPreset, ValidationPreset, export_asset, format_bytes,
+    load_asset, load_asset_metadata, resolve_preset_for_asset, validate_asset,
 };
 use std::io::{self, BufRead, BufReader, IsTerminal, Read, Write};
 use std::net::TcpStream;
@@ -270,7 +270,7 @@ fn run_check_single(
         }
     };
 
-    let asset = match load_asset(path) {
+    let asset = match load_asset_metadata(path) {
         Ok(a) => a,
         Err(err) => {
             eprintln!("error: failed to load {}: {err}", path.display());
@@ -431,6 +431,7 @@ fn run_check_batch(
     let mut warned = 0usize;
     let mut failed = 0usize;
     let mut saw_project_config = false;
+    let mut config_cache = ProjectConfigCache::default();
 
     for file in files {
         let display_name = file
@@ -439,7 +440,30 @@ fn run_check_batch(
             .map(str::to_string)
             .unwrap_or_else(|| file.display().to_string());
 
-        let resolved = match resolve_effective_preset(file, explicit_preset, overrides) {
+        let resolved = match explicit_preset {
+            Some(p) => {
+                let mut preset = p.clone();
+                overrides.apply(&mut preset);
+                Ok(ResolvedPreset {
+                    preset,
+                    source_path: None,
+                    matched_overrides: Vec::new(),
+                })
+            }
+            None => config_cache
+                .resolve_for_asset(file)
+                .map(|mut r| {
+                    overrides.apply(&mut r.preset);
+                    r
+                })
+                .map_err(|err| {
+                    format!(
+                        "failed to load .meshwatch.toml for {}: {err}",
+                        file.display()
+                    )
+                }),
+        };
+        let resolved = match resolved {
             Ok(r) => {
                 if r.source_path.is_some() {
                     saw_project_config = true;
@@ -468,7 +492,7 @@ fn run_check_batch(
             }
         };
 
-        match load_asset(file) {
+        match load_asset_metadata(file) {
             Ok(asset) => {
                 let report = validate_asset(&asset, &resolved.preset);
                 match report.overall {
@@ -670,7 +694,7 @@ fn summarize_batch_report(report: &mw_core::ValidationReport) -> String {
 }
 
 fn run_inspect(path: PathBuf, json: bool) -> ExitCode {
-    let asset = match load_asset(&path) {
+    let asset = match load_asset_metadata(&path) {
         Ok(a) => a,
         Err(err) => {
             eprintln!("error: failed to load {}: {err}", path.display());

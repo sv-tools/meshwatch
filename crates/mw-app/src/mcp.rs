@@ -152,8 +152,9 @@ fn handle_connection(
     let path = raw_path.split('?').next().unwrap_or("/");
 
     let mut content_length = 0usize;
+    let mut line = String::new();
     loop {
-        let mut line = String::new();
+        line.clear();
         if reader.read_line(&mut line)? == 0 {
             break;
         }
