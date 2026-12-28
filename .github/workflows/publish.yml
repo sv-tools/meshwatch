@@ -1,8 +1,10 @@
 name: Publish
 
-# External-distribution half of the release flow: updates Formula/meshwatch.rb
-# in sv-tools/homebrew-apps using the exact tarballs & SHA256s attached to the
-# GitHub Release by `release-stage.yml`.
+# External-distribution half of the release flow:
+# 1. Updates Formula/meshwatch.rb in sv-tools/homebrew-apps using the exact
+#    tarballs & SHA256s attached to the GitHub Release by `release-stage.yml`.
+# 2. Builds & deploys the WebAssembly 3D inspector (`crates/mw-web`) to
+#    GitHub Pages (https://meshwatch.vilgelm.com) for the published release tag.
 #
 # Fires automatically when a draft GitHub Release is published, and also
 # supports manual `workflow_dispatch` to retry a tag without re-tagging.
@@ -13,7 +15,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag to (re)publish to Homebrew tap (e.g. v0.1.0)"
+        description: "Release tag to (re)publish to Homebrew tap and GitHub Pages (e.g. v0.4.0)"
         required: true
         type: string
 
@@ -176,3 +178,65 @@ jobs:
             git commit -m "meshwatch ${VERSION}"
             git push
           fi
+
+  BuildWebDemo:
+    name: Build WebAssembly Demo
+    needs: Resolve
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pages: write
+      id-token: write
+    env:
+      CARGO_TERM_COLOR: always
+    steps:
+      - name: Checkout release tag
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.Resolve.outputs.tag }}
+
+      - name: Setup Rust toolchain (wasm32)
+        uses: actions-rust-lang/setup-rust-toolchain@3f76200202540b8520e0c156f4476e06c333d410 # v2.0.2
+        with:
+          toolchain: stable
+          target: wasm32-unknown-unknown
+
+      - name: Install wasm-bindgen-cli & binaryen (wasm-opt)
+        run: |
+          WBG_VER=$(awk '/^name = "wasm-bindgen"$/{getline; gsub(/"/, "", $3); print $3; exit}' Cargo.lock)
+          echo "Detected wasm-bindgen version from Cargo.lock: ${WBG_VER}"
+          URL="https://github.com/wasm-bindgen/wasm-bindgen/releases/download/${WBG_VER}/wasm-bindgen-${WBG_VER}-x86_64-unknown-linux-musl.tar.gz"
+          mkdir -p "$HOME/.local/bin"
+          if curl -fsSL "$URL" | tar -xz --strip-components=1 -C "$HOME/.local/bin" --wildcards '*/wasm-bindgen'; then
+            echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+          else
+            cargo install --locked wasm-bindgen-cli --version "${WBG_VER}"
+          fi
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq binaryen
+
+      - name: Build static web demo site
+        run: ./scripts/build-wasm-demo.sh target/wasm-site
+
+      - name: Configure GitHub Pages
+        uses: actions/configure-pages@45bfe0192ca1faeb007ade9deae92b16b8254a0d # v6.0.0
+
+      - name: Upload Pages artifact
+        uses: actions/upload-pages-artifact@184611a949513b20f61dfa428290541c8711cfdf # v5.0.1
+        with:
+          path: target/wasm-site
+
+  DeployWebDemo:
+    name: Deploy WebAssembly Demo (GitHub Pages)
+    needs: BuildWebDemo
+    runs-on: ubuntu-latest
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - name: Deploy to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@368f82528645a54fb793d4d04e342629a3f51346 # v5.0.1
