@@ -1,4 +1,4 @@
-use crate::preset::{PresetError, ValidationPreset};
+use crate::preset::{PresetError, RuleSeverity, ValidationPreset};
 use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
 use std::collections::HashMap;
@@ -21,10 +21,42 @@ impl ResolvedPreset {
     pub fn matched_override(&self) -> Option<&str> {
         self.matched_overrides.last().map(String::as_str)
     }
+
+    /// Resolves `[textures] search_roots` entries relative to the `.meshwatch.toml` directory
+    /// (expanding directory globs such as `data/*/assets/hd` when wildcards are present).
+    pub fn resolved_texture_roots(&self) -> Vec<PathBuf> {
+        if self.preset.textures.search_roots.is_empty() {
+            return Vec::new();
+        }
+        let base_dir = self
+            .source_path
+            .as_deref()
+            .and_then(Path::parent)
+            .map(Path::to_path_buf)
+            .or_else(|| std::env::current_dir().ok())
+            .unwrap_or_else(|| PathBuf::from("."));
+        resolve_search_roots(&base_dir, &self.preset.textures.search_roots)
+    }
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
-struct PresetPatch {
+#[serde(deny_unknown_fields)]
+struct ProjectConfigFile {
+    name: Option<String>,
+    description: Option<String>,
+    orientation: Option<OrientationPatch>,
+    geometry: Option<GeometryPatch>,
+    topology: Option<TopologyPatch>,
+    materials: Option<MaterialPatch>,
+    textures: Option<TexturePatch>,
+    #[serde(default)]
+    overrides: Vec<RuleOverride>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RuleOverride {
+    glob: String,
     name: Option<String>,
     description: Option<String>,
     orientation: Option<OrientationPatch>,
@@ -35,21 +67,7 @@ struct PresetPatch {
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
-struct ProjectConfigFile {
-    #[serde(flatten)]
-    base: PresetPatch,
-    #[serde(default)]
-    overrides: Vec<RuleOverride>,
-}
-
-#[derive(Debug, Clone, Default, Deserialize)]
-struct RuleOverride {
-    glob: String,
-    #[serde(flatten)]
-    patch: PresetPatch,
-}
-
-#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct OrientationPatch {
     expected_up: Option<String>,
     expected_front: Option<String>,
@@ -59,30 +77,40 @@ struct OrientationPatch {
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct GeometryPatch {
     warn_triangles: Option<usize>,
     max_triangles: Option<usize>,
+    warn_vertices: Option<usize>,
+    max_vertices: Option<usize>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct TopologyPatch {
     require_watertight: Option<bool>,
     weld_epsilon_meters: Option<f32>,
+    open_edges_severity: Option<RuleSeverity>,
+    max_non_manifold_edges: Option<usize>,
+    max_degenerate_triangles: Option<usize>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct MaterialPatch {
     max_materials: Option<usize>,
     fail_on_excess: Option<bool>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct TexturePatch {
     max_resolution: Option<u32>,
     require_base_color: Option<bool>,
     require_normal: Option<bool>,
     require_metallic_roughness: Option<bool>,
     fail_on_missing_maps: Option<bool>,
+    search_roots: Option<Vec<String>>,
 }
 
 struct ParsedProjectConfig {
@@ -133,11 +161,26 @@ impl ProjectConfigCache {
 }
 
 fn load_parsed_config(config_path: &Path) -> Result<ParsedProjectConfig, PresetError> {
-    let text = std::fs::read_to_string(config_path)?;
-    let cfg: ProjectConfigFile = toml::from_str(&text)?;
+    let text = std::fs::read_to_string(config_path).map_err(|source| PresetError::Io {
+        path: config_path.to_path_buf(),
+        source,
+    })?;
+    let cfg: ProjectConfigFile = toml::from_str(&text).map_err(|source| PresetError::Toml {
+        path: config_path.to_path_buf(),
+        source,
+    })?;
 
     let mut base_preset = ValidationPreset::default();
-    apply_patch(&mut base_preset, &cfg.base);
+    apply_fields(
+        &mut base_preset,
+        cfg.name.as_deref(),
+        cfg.description.as_deref(),
+        cfg.orientation.as_ref(),
+        cfg.geometry.as_ref(),
+        cfg.topology.as_ref(),
+        cfg.materials.as_ref(),
+        cfg.textures.as_ref(),
+    );
 
     let config_dir = config_path.parent().unwrap_or_else(|| Path::new("."));
     let canon_dir = std::fs::canonicalize(config_dir).unwrap_or_else(|_| config_dir.to_path_buf());
@@ -160,7 +203,16 @@ fn evaluate_parsed_config(
 
     for ov in &parsed.overrides {
         if glob_match(&ov.glob, &rel_str) {
-            apply_patch(&mut preset, &ov.patch);
+            apply_fields(
+                &mut preset,
+                ov.name.as_deref(),
+                ov.description.as_deref(),
+                ov.orientation.as_ref(),
+                ov.geometry.as_ref(),
+                ov.topology.as_ref(),
+                ov.materials.as_ref(),
+                ov.textures.as_ref(),
+            );
             matched_overrides.push(ov.glob.clone());
         }
     }
@@ -172,14 +224,24 @@ fn evaluate_parsed_config(
     }
 }
 
-fn apply_patch(preset: &mut ValidationPreset, patch: &PresetPatch) {
-    if let Some(n) = &patch.name {
-        preset.name = n.clone();
+#[allow(clippy::too_many_arguments)]
+fn apply_fields(
+    preset: &mut ValidationPreset,
+    name: Option<&str>,
+    description: Option<&str>,
+    orientation: Option<&OrientationPatch>,
+    geometry: Option<&GeometryPatch>,
+    topology: Option<&TopologyPatch>,
+    materials: Option<&MaterialPatch>,
+    textures: Option<&TexturePatch>,
+) {
+    if let Some(n) = name {
+        preset.name = n.to_string();
     }
-    if let Some(d) = &patch.description {
-        preset.description = d.clone();
+    if let Some(d) = description {
+        preset.description = d.to_string();
     }
-    if let Some(o) = &patch.orientation {
+    if let Some(o) = orientation {
         if let Some(v) = &o.expected_up {
             preset.orientation.expected_up = v.clone();
         }
@@ -196,7 +258,7 @@ fn apply_patch(preset: &mut ValidationPreset, patch: &PresetPatch) {
             preset.orientation.max_dimension_meters = v;
         }
     }
-    if let Some(g) = &patch.geometry {
+    if let Some(g) = geometry {
         if let Some(v) = g.max_triangles {
             preset.geometry.max_triangles = v;
             if g.warn_triangles.is_none() && preset.geometry.warn_triangles > v {
@@ -206,16 +268,40 @@ fn apply_patch(preset: &mut ValidationPreset, patch: &PresetPatch) {
         if let Some(v) = g.warn_triangles {
             preset.geometry.warn_triangles = v;
         }
+        if let Some(v) = g.max_vertices {
+            preset.geometry.max_vertices = Some(v);
+            if g.warn_vertices.is_none()
+                && let Some(w) = preset.geometry.warn_vertices
+                && w > v
+            {
+                preset.geometry.warn_vertices = Some(v);
+            }
+        }
+        if let Some(v) = g.warn_vertices {
+            preset.geometry.warn_vertices = Some(v);
+        }
     }
-    if let Some(t) = &patch.topology {
+    if let Some(t) = topology {
         if let Some(v) = t.require_watertight {
             preset.topology.require_watertight = v;
+            if t.open_edges_severity.is_none() {
+                preset.topology.open_edges_severity = None;
+            }
         }
         if let Some(v) = t.weld_epsilon_meters {
             preset.topology.weld_epsilon_meters = v;
         }
+        if let Some(sev) = t.open_edges_severity {
+            preset.topology.open_edges_severity = Some(sev);
+        }
+        if let Some(v) = t.max_non_manifold_edges {
+            preset.topology.max_non_manifold_edges = Some(v);
+        }
+        if let Some(v) = t.max_degenerate_triangles {
+            preset.topology.max_degenerate_triangles = Some(v);
+        }
     }
-    if let Some(m) = &patch.materials {
+    if let Some(m) = materials {
         if let Some(v) = m.max_materials {
             preset.materials.max_materials = v;
         }
@@ -223,7 +309,7 @@ fn apply_patch(preset: &mut ValidationPreset, patch: &PresetPatch) {
             preset.materials.fail_on_excess = v;
         }
     }
-    if let Some(tx) = &patch.textures {
+    if let Some(tx) = textures {
         if let Some(v) = tx.max_resolution {
             preset.textures.max_resolution = v;
         }
@@ -238,6 +324,101 @@ fn apply_patch(preset: &mut ValidationPreset, patch: &PresetPatch) {
         }
         if let Some(v) = tx.fail_on_missing_maps {
             preset.textures.fail_on_missing_maps = v;
+        }
+        if let Some(roots) = &tx.search_roots {
+            preset.textures.search_roots = roots.clone();
+        }
+    }
+}
+
+/// Resolves configured texture search roots relative to `base_dir`, expanding directory globs
+/// (`*`, `?`, `**`) when wildcards are present.
+pub fn resolve_search_roots(base_dir: &Path, patterns: &[String]) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    for raw in patterns {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let has_glob = trimmed.contains('*') || trimmed.contains('?');
+        if !has_glob {
+            let candidate = {
+                let p = Path::new(trimmed);
+                if p.is_absolute() {
+                    p.to_path_buf()
+                } else {
+                    base_dir.join(p)
+                }
+            };
+            if !out.contains(&candidate) {
+                out.push(candidate);
+            }
+            continue;
+        }
+
+        let norm = normalize_posix(trimmed);
+        let segs: Vec<&str> = norm.split('/').filter(|s| !s.is_empty()).collect();
+        let start = if Path::new(trimmed).is_absolute() {
+            PathBuf::from("/")
+        } else {
+            base_dir.to_path_buf()
+        };
+        let mut matched = Vec::new();
+        expand_dir_glob_recursive(&start, &segs, 0, &mut matched);
+        matched.sort();
+        for dir in matched {
+            if !out.contains(&dir) {
+                out.push(dir);
+            }
+        }
+    }
+    out
+}
+
+fn expand_dir_glob_recursive(cur: &Path, segs: &[&str], idx: usize, out: &mut Vec<PathBuf>) {
+    if idx >= segs.len() {
+        if cur.is_dir() {
+            out.push(cur.to_path_buf());
+        }
+        return;
+    }
+
+    let seg = segs[idx];
+    if seg == "**" {
+        // Match zero segments
+        expand_dir_glob_recursive(cur, segs, idx + 1, out);
+        // Match one or more subdirectories
+        if let Ok(entries) = std::fs::read_dir(cur) {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.is_dir() {
+                    let name = path.file_name().and_then(|s| s.to_str()).unwrap_or("");
+                    if !name.starts_with('.') {
+                        expand_dir_glob_recursive(&path, segs, idx, out);
+                    }
+                }
+            }
+        }
+        return;
+    }
+
+    if !seg.contains('*') && !seg.contains('?') {
+        let next = cur.join(seg);
+        if next.is_dir() {
+            expand_dir_glob_recursive(&next, segs, idx + 1, out);
+        }
+        return;
+    }
+
+    if let Ok(entries) = std::fs::read_dir(cur) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir()
+                && let Some(name) = path.file_name().and_then(|s| s.to_str())
+                && match_single_segment(seg, name)
+            {
+                expand_dir_glob_recursive(&path, segs, idx + 1, out);
+            }
         }
     }
 }

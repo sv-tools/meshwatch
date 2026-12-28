@@ -1,7 +1,7 @@
 use clap::{Parser, Subcommand};
 use mw_core::{
-    CheckStatus, ProjectConfigCache, ResolvedPreset, ValidationPreset, export_asset, format_bytes,
-    load_asset, load_asset_metadata, resolve_preset_for_asset, validate_asset,
+    CheckStatus, LoadOptions, ProjectConfigCache, ResolvedPreset, ValidationPreset, export_asset,
+    format_bytes, load_asset_with_options, resolve_preset_for_asset, validate_asset,
 };
 use rayon::prelude::*;
 use std::io::{self, BufRead, BufReader, IsTerminal, Read, Write};
@@ -47,6 +47,14 @@ enum Command {
         #[arg(long)]
         warn_budget: Option<usize>,
 
+        /// Override maximum vertex budget
+        #[arg(long)]
+        max_vertices: Option<usize>,
+
+        /// Override soft warning vertex threshold
+        #[arg(long)]
+        warn_vertices: Option<usize>,
+
         /// Override maximum material slot count
         #[arg(long)]
         max_materials: Option<usize>,
@@ -55,15 +63,27 @@ enum Command {
         #[arg(long)]
         max_texture_res: Option<u32>,
 
-        /// Allow open boundary edges without failing
+        /// Extra root directory searched for external texture URIs (repeatable)
+        #[arg(long = "texture-root")]
+        texture_roots: Vec<PathBuf>,
+
+        /// Allow open boundary edges without failing or warning
         #[arg(long)]
         allow_open_edges: bool,
+
+        /// Maximum allowed non-manifold edges (independent of require_watertight)
+        #[arg(long)]
+        max_non_manifold_edges: Option<usize>,
+
+        /// Maximum allowed degenerate/collapsed triangles (independent of require_watertight)
+        #[arg(long)]
+        max_degenerate_triangles: Option<usize>,
 
         /// Treat warnings as failures (non-zero exit code)
         #[arg(long)]
         strict: bool,
 
-        /// Emit machine-readable JSON output
+        /// Emit machine-readable JSON output (unified schema for single or batch checks)
         #[arg(long)]
         json: bool,
     },
@@ -72,6 +92,10 @@ enum Command {
     Inspect {
         /// Path to the .glb or .gltf asset
         path: PathBuf,
+
+        /// Extra root directory searched for external texture URIs (repeatable)
+        #[arg(long = "texture-root")]
+        texture_roots: Vec<PathBuf>,
 
         /// Emit machine-readable JSON output
         #[arg(long)]
@@ -96,6 +120,10 @@ enum Command {
 
         /// Destination file path (.glb, .obj, .stl, or .ply)
         output: PathBuf,
+
+        /// Extra root directory searched for external texture URIs (repeatable)
+        #[arg(long = "texture-root")]
+        texture_roots: Vec<PathBuf>,
     },
 
     /// Display application info, author bio, repository, and website links
@@ -116,24 +144,43 @@ fn main() -> ExitCode {
             preset,
             budget,
             warn_budget,
+            max_vertices,
+            warn_vertices,
             max_materials,
             max_texture_res,
+            texture_roots,
             allow_open_edges,
+            max_non_manifold_edges,
+            max_degenerate_triangles,
             strict,
             json,
-        } => run_check(
-            paths,
-            recursive,
-            preset,
-            budget,
-            warn_budget,
-            max_materials,
-            max_texture_res,
-            allow_open_edges,
-            strict,
+        } => {
+            let overrides = CliRuleOverrides {
+                budget,
+                warn_budget,
+                max_vertices,
+                warn_vertices,
+                max_materials,
+                max_texture_res,
+                allow_open_edges,
+                max_non_manifold_edges,
+                max_degenerate_triangles,
+            };
+            run_check(
+                paths,
+                recursive,
+                preset,
+                overrides,
+                &texture_roots,
+                strict,
+                json,
+            )
+        }
+        Command::Inspect {
+            path,
+            texture_roots,
             json,
-        ),
-        Command::Inspect { path, json } => run_inspect(path, json),
+        } => run_inspect(path, &texture_roots, json),
         Command::Mcp { host, port } => {
             let resolved_port = port
                 .or_else(|| {
@@ -144,7 +191,11 @@ fn main() -> ExitCode {
                 .unwrap_or(7842);
             run_mcp_stdio_bridge(&host, resolved_port)
         }
-        Command::Convert { input, output } => run_convert(input, output),
+        Command::Convert {
+            input,
+            output,
+            texture_roots,
+        } => run_convert(input, output, &texture_roots),
         Command::About { json } => run_about(json),
     }
 }
@@ -153,9 +204,13 @@ fn main() -> ExitCode {
 struct CliRuleOverrides {
     budget: Option<usize>,
     warn_budget: Option<usize>,
+    max_vertices: Option<usize>,
+    warn_vertices: Option<usize>,
     max_materials: Option<usize>,
     max_texture_res: Option<u32>,
     allow_open_edges: bool,
+    max_non_manifold_edges: Option<usize>,
+    max_degenerate_triangles: Option<usize>,
 }
 
 impl CliRuleOverrides {
@@ -169,6 +224,18 @@ impl CliRuleOverrides {
         if let Some(warn_tris) = self.warn_budget {
             preset.geometry.warn_triangles = warn_tris;
         }
+        if let Some(max_verts) = self.max_vertices {
+            preset.geometry.max_vertices = Some(max_verts);
+            if self.warn_vertices.is_none()
+                && let Some(w) = preset.geometry.warn_vertices
+                && w > max_verts
+            {
+                preset.geometry.warn_vertices = Some(max_verts);
+            }
+        }
+        if let Some(warn_verts) = self.warn_vertices {
+            preset.geometry.warn_vertices = Some(warn_verts);
+        }
         if let Some(max_mats) = self.max_materials {
             preset.materials.max_materials = max_mats;
         }
@@ -177,8 +244,25 @@ impl CliRuleOverrides {
         }
         if self.allow_open_edges {
             preset.topology.require_watertight = false;
+            preset.topology.open_edges_severity = None;
+        }
+        if let Some(max_nm) = self.max_non_manifold_edges {
+            preset.topology.max_non_manifold_edges = Some(max_nm);
+        }
+        if let Some(max_deg) = self.max_degenerate_triangles {
+            preset.topology.max_degenerate_triangles = Some(max_deg);
         }
     }
+}
+
+fn collect_texture_roots(resolved: &ResolvedPreset, cli_roots: &[PathBuf]) -> Vec<PathBuf> {
+    let mut roots = resolved.resolved_texture_roots();
+    for r in cli_roots {
+        if !roots.contains(r) {
+            roots.push(r.clone());
+        }
+    }
+    roots
 }
 
 fn resolve_effective_preset(
@@ -203,16 +287,12 @@ fn resolve_effective_preset(
     Ok(resolved)
 }
 
-#[allow(clippy::too_many_arguments)]
 fn run_check(
     paths: Vec<PathBuf>,
     recursive: bool,
     preset_path: Option<PathBuf>,
-    budget: Option<usize>,
-    warn_budget: Option<usize>,
-    max_materials: Option<usize>,
-    max_texture_res: Option<u32>,
-    allow_open_edges: bool,
+    overrides: CliRuleOverrides,
+    cli_texture_roots: &[PathBuf],
     strict: bool,
     json: bool,
 ) -> ExitCode {
@@ -227,17 +307,16 @@ fn run_check(
         None => None,
     };
 
-    let overrides = CliRuleOverrides {
-        budget,
-        warn_budget,
-        max_materials,
-        max_texture_res,
-        allow_open_edges,
-    };
-
     let is_batch = paths.len() > 1 || paths.iter().any(|p| p.is_dir());
     if !is_batch {
-        return run_check_single(&paths[0], explicit_preset.as_ref(), overrides, strict, json);
+        return run_check_single(
+            &paths[0],
+            explicit_preset.as_ref(),
+            overrides,
+            cli_texture_roots,
+            strict,
+            json,
+        );
     }
 
     let files = match collect_asset_files(&paths, recursive) {
@@ -253,13 +332,21 @@ fn run_check(
         return ExitCode::from(2);
     }
 
-    run_check_batch(&files, explicit_preset.as_ref(), overrides, strict, json)
+    run_check_batch(
+        &files,
+        explicit_preset.as_ref(),
+        overrides,
+        cli_texture_roots,
+        strict,
+        json,
+    )
 }
 
 fn run_check_single(
     path: &Path,
     explicit_preset: Option<&ValidationPreset>,
     overrides: CliRuleOverrides,
+    cli_texture_roots: &[PathBuf],
     strict: bool,
     json: bool,
 ) -> ExitCode {
@@ -271,29 +358,46 @@ fn run_check_single(
         }
     };
 
-    let asset = match load_asset_metadata(path) {
-        Ok(a) => a,
-        Err(err) => {
-            eprintln!("error: failed to load {}: {err}", path.display());
-            return ExitCode::from(2);
-        }
-    };
+    let texture_roots = collect_texture_roots(&resolved, cli_texture_roots);
+    let asset =
+        match load_asset_with_options(path, LoadOptions::metadata_only_with_roots(texture_roots)) {
+            Ok(a) => a,
+            Err(err) => {
+                eprintln!("error: failed to load {}: {err}", path.display());
+                return ExitCode::from(2);
+            }
+        };
 
     let report = validate_asset(&asset, &resolved.preset);
 
     if json {
-        let mut payload = serde_json::json!({
+        let mut entry = serde_json::json!({
             "asset": asset.name,
             "path": path,
+            "preset": report.preset_name,
+            "status": report.overall,
             "metrics": asset.metrics,
             "report": report,
         });
         if let Some(src) = &resolved.source_path {
-            payload["preset_source"] = serde_json::json!(src);
+            entry["preset_source"] = serde_json::json!(src);
         }
         if let Some(ov) = resolved.matched_override() {
-            payload["matched_override"] = serde_json::json!(ov);
+            entry["matched_override"] = serde_json::json!(ov);
         }
+        let (passed, warned, failed) = match report.overall {
+            CheckStatus::Pass => (1usize, 0usize, 0usize),
+            CheckStatus::Warn => (0, 1, 0),
+            CheckStatus::Fail => (0, 0, 1),
+        };
+        let payload = serde_json::json!({
+            "preset": report.preset_name,
+            "total": 1,
+            "passed": passed,
+            "warned": warned,
+            "failed": failed,
+            "results": [entry],
+        });
         match serde_json::to_string_pretty(&payload) {
             Ok(s) => println!("{s}"),
             Err(err) => {
@@ -424,6 +528,7 @@ fn run_check_batch(
     files: &[PathBuf],
     explicit_preset: Option<&ValidationPreset>,
     overrides: CliRuleOverrides,
+    cli_texture_roots: &[PathBuf],
     strict: bool,
     json: bool,
 ) -> ExitCode {
@@ -498,7 +603,11 @@ fn run_check_batch(
                 }
             };
 
-            match load_asset_metadata(file) {
+            let texture_roots = collect_texture_roots(&resolved, cli_texture_roots);
+            match load_asset_with_options(
+                file,
+                LoadOptions::metadata_only_with_roots(texture_roots),
+            ) {
                 Ok(asset) => {
                     let report = validate_asset(&asset, &resolved.preset);
                     let summary = summarize_batch_report(&report);
@@ -705,8 +814,19 @@ fn summarize_batch_report(report: &mw_core::ValidationReport) -> String {
     }
 }
 
-fn run_inspect(path: PathBuf, json: bool) -> ExitCode {
-    let asset = match load_asset_metadata(&path) {
+fn run_inspect(path: PathBuf, cli_texture_roots: &[PathBuf], json: bool) -> ExitCode {
+    let mut texture_roots = resolve_preset_for_asset(&path)
+        .map(|r| r.resolved_texture_roots())
+        .unwrap_or_default();
+    for r in cli_texture_roots {
+        if !texture_roots.contains(r) {
+            texture_roots.push(r.clone());
+        }
+    }
+    let asset = match load_asset_with_options(
+        &path,
+        LoadOptions::metadata_only_with_roots(texture_roots),
+    ) {
         Ok(a) => a,
         Err(err) => {
             eprintln!("error: failed to load {}: {err}", path.display());
@@ -725,8 +845,12 @@ fn run_inspect(path: PathBuf, json: bool) -> ExitCode {
                 "name": t.name,
                 "width": t.width,
                 "height": t.height,
+                "format": t.format.label(),
                 "usages": t.usages,
+                "is_external": t.is_external,
+                "source_path": t.source_path,
             })).collect::<Vec<_>>(),
+            "missing_textures": asset.missing_textures,
         });
         match serde_json::to_string_pretty(&payload) {
             Ok(s) => println!("{s}"),
@@ -805,11 +929,12 @@ fn run_inspect(path: PathBuf, json: bool) -> ExitCode {
             "embedded"
         };
         println!(
-            "  - #{} {} ({}x{}, {}) {:?}",
+            "  - #{} {} ({}x{}, {}, {}) {:?}",
             tex.index,
             tex.name.as_deref().unwrap_or("unnamed"),
             tex.width,
             tex.height,
+            tex.format.label(),
             origin,
             tex.usages
         );
@@ -827,14 +952,23 @@ fn run_inspect(path: PathBuf, json: bool) -> ExitCode {
     ExitCode::SUCCESS
 }
 
-fn run_convert(input: PathBuf, output: PathBuf) -> ExitCode {
-    let asset = match load_asset(&input) {
-        Ok(a) => a,
-        Err(err) => {
-            eprintln!("error: failed to load {}: {err}", input.display());
-            return ExitCode::from(2);
+fn run_convert(input: PathBuf, output: PathBuf, cli_texture_roots: &[PathBuf]) -> ExitCode {
+    let mut texture_roots = resolve_preset_for_asset(&input)
+        .map(|r| r.resolved_texture_roots())
+        .unwrap_or_default();
+    for r in cli_texture_roots {
+        if !texture_roots.contains(r) {
+            texture_roots.push(r.clone());
         }
-    };
+    }
+    let asset =
+        match load_asset_with_options(&input, LoadOptions::with_texture_roots(texture_roots)) {
+            Ok(a) => a,
+            Err(err) => {
+                eprintln!("error: failed to load {}: {err}", input.display());
+                return ExitCode::from(2);
+            }
+        };
     if let Err(err) = export_asset(&asset, &output) {
         eprintln!("error: failed to export {}: {err}", output.display());
         return ExitCode::from(2);
@@ -1060,7 +1194,8 @@ fn fallback_tool_definitions() -> serde_json::Value {
                 "type": "object",
                 "properties": {
                     "path": { "type": "string", "description": "Path to a .glb or .gltf file on disk." },
-                    "frame_camera": { "type": "boolean", "description": "Auto-frame the camera around the newly loaded asset (default true)." }
+                    "frame_camera": { "type": "boolean", "description": "Auto-frame the camera around the newly loaded asset (default true)." },
+                    "texture_roots": { "type": "array", "items": { "type": "string" } }
                 },
                 "required": ["path"],
                 "additionalProperties": false
@@ -1151,9 +1286,13 @@ fn fallback_tool_definitions() -> serde_json::Value {
                 "properties": {
                     "max_triangles": { "type": "integer", "minimum": 1 },
                     "warn_triangles": { "type": "integer", "minimum": 1 },
+                    "max_vertices": { "type": "integer", "minimum": 1 },
+                    "warn_vertices": { "type": "integer", "minimum": 1 },
                     "max_materials": { "type": "integer", "minimum": 1 },
                     "max_texture_resolution": { "type": "integer", "minimum": 16 },
                     "require_watertight": { "type": "boolean" },
+                    "max_non_manifold_edges": { "type": "integer", "minimum": 0 },
+                    "max_degenerate_triangles": { "type": "integer", "minimum": 0 },
                     "reset_default": { "type": "boolean" }
                 },
                 "additionalProperties": false

@@ -1,4 +1,4 @@
-use crate::asset::{LoadedAsset, TextureData};
+use crate::asset::{LoadedAsset, TextureData, TexturePixelFormat};
 use glam::Vec3;
 use image::{ImageBuffer, ImageFormat, Rgba};
 use rayon::prelude::*;
@@ -18,6 +18,8 @@ pub enum ExportError {
     },
     #[error("failed to encode PNG texture: {0}")]
     Image(#[from] image::ImageError),
+    #[error("cannot encode GPU block-compressed texture ({0}) to PNG during export")]
+    CompressedTextureExport(&'static str),
     #[error("asset has no geometry to export")]
     EmptyAsset,
     #[error("unsupported export format '{0}' (supported: .glb, .obj, .stl, .ply)")]
@@ -651,6 +653,9 @@ pub fn export_ply(asset: &LoadedAsset, path: impl AsRef<Path>) -> Result<(), Exp
 
 /// Zero-copy PNG encoder borrowing `tex.rgba8` directly without cloning the pixel buffer.
 fn encode_texture_png_into(tex: &TextureData, dest: &mut Vec<u8>) -> Result<(), ExportError> {
+    if tex.format != TexturePixelFormat::Rgba8 {
+        return Err(ExportError::CompressedTextureExport(tex.format.label()));
+    }
     let img = ImageBuffer::<Rgba<u8>, &[u8]>::from_raw(tex.width, tex.height, tex.rgba8.as_slice())
         .ok_or_else(|| {
             ExportError::Image(image::ImageError::Parameter(

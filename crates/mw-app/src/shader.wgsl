@@ -306,7 +306,13 @@ fn fs_main(in: VertexOutput, @builtin(front_facing) is_front: bool) -> @location
         if t_len > 0.0001 {
             let t = t_raw / t_len;
             let b = cross(n, t) * in.world_tangent.w;
-            let map_n = tex_normal.xyz * 2.0 - vec3<f32>(1.0);
+            var map_n = tex_normal.xyz * 2.0 - vec3<f32>(1.0);
+            if material.has_normal_map == 2u {
+                // 2-channel BC5 normal map: reconstruct Z from unit hemisphere
+                let xy = tex_normal.xy * 2.0 - vec2<f32>(1.0);
+                let z = sqrt(max(0.0, 1.0 - dot(xy, xy)));
+                map_n = vec3<f32>(xy, z);
+            }
             n = normalize(t * map_n.x + b * map_n.y + n * map_n.z);
         }
     }

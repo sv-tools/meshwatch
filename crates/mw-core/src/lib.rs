@@ -3,6 +3,7 @@ pub mod animation;
 pub mod asset;
 pub mod config;
 pub mod export;
+pub mod ktx2;
 pub mod loader;
 pub mod preset;
 pub mod topology;
@@ -14,11 +15,12 @@ pub use animation::{
 };
 pub use asset::{
     AssetMetrics, BoundingBox, LoadedAsset, MaterialInfo, MemoryFootprint, MeshPrimitive,
-    PivotMetrics, TextureData, TextureUsage, TopologyStats, Vertex, format_bytes,
+    PivotMetrics, TextureData, TexturePixelFormat, TextureUsage, TopologyStats, Vertex,
+    format_bytes,
 };
 pub use config::{
     PROJECT_CONFIG_FILENAME, ProjectConfigCache, ResolvedPreset, find_project_config, glob_match,
-    resolve_preset_for_asset,
+    resolve_preset_for_asset, resolve_search_roots,
 };
 pub use export::{
     ExportError, ExportFormat, encode_glb_bytes, export_asset, export_glb, export_obj, export_ply,
@@ -29,8 +31,8 @@ pub use loader::{
     load_asset_from_bytes, load_asset_metadata, load_asset_with_options,
 };
 pub use preset::{
-    GeometryRules, MaterialRules, OrientationRules, PresetError, TextureRules, TopologyRules,
-    ValidationPreset,
+    GeometryRules, MaterialRules, OrientationRules, PresetError, RuleSeverity, TextureRules,
+    TopologyRules, ValidationPreset,
 };
 pub use topology::{FxBuildHasher, FxHasher, analyze_topology};
 pub use validator::{CheckResult, CheckStatus, ValidationReport, validate_asset};

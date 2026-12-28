@@ -28,9 +28,10 @@ use crate::report_card::{
 use crate::watcher::HotReloader;
 use glam::Vec3;
 use mw_core::{
-    AnimationScratch, LoadedAsset, ResolvedPreset, TextureUsage, ValidationPreset,
+    AnimationScratch, LoadOptions, LoadedAsset, ResolvedPreset, TextureUsage, ValidationPreset,
     ValidationReport, attach_external_texture, export_glb, export_obj, export_ply, export_stl,
-    infer_texture_usage_from_path, load_asset, resolve_preset_for_asset, validate_asset,
+    infer_texture_usage_from_path, load_asset_with_options, resolve_preset_for_asset,
+    validate_asset,
 };
 use serde_json::{Value, json};
 use std::collections::HashMap;
@@ -61,6 +62,7 @@ struct AssetTab {
 
 struct App {
     initial_paths: Vec<PathBuf>,
+    extra_texture_roots: Vec<PathBuf>,
     event_proxy: EventLoopProxy<AppEvent>,
     window: Option<Arc<Window>>,
     renderer: Option<Renderer>,
@@ -95,6 +97,7 @@ struct App {
 impl App {
     fn new(
         initial_paths: Vec<PathBuf>,
+        extra_texture_roots: Vec<PathBuf>,
         mcp_port: Option<u16>,
         event_proxy: EventLoopProxy<AppEvent>,
     ) -> Self {
@@ -111,6 +114,7 @@ impl App {
         });
         Self {
             initial_paths,
+            extra_texture_roots,
             event_proxy,
             window: None,
             renderer: None,
@@ -263,25 +267,36 @@ impl App {
         self.request_redraw();
 
         let proxy = self.event_proxy.clone();
+        let cli_texture_roots = self.extra_texture_roots.clone();
         let _ = std::thread::Builder::new()
             .name("meshwatch-loader".to_string())
             .spawn(move || {
-                let result = match load_asset(&path) {
+                // Resolve .meshwatch.toml first so configured [textures] search_roots are available during asset loading.
+                let (resolved_preset, preset_error) =
+                    match resolve_preset_for_asset(&canonical_path) {
+                        Ok(resolved) => (resolved, None),
+                        Err(err) => (
+                            ResolvedPreset {
+                                preset: ValidationPreset::default(),
+                                source_path: None,
+                                matched_overrides: Vec::new(),
+                            },
+                            Some(format!(
+                                "Failed to parse .meshwatch.toml (using default): {err}"
+                            )),
+                        ),
+                    };
+
+                let mut texture_roots = resolved_preset.resolved_texture_roots();
+                for root in cli_texture_roots {
+                    if !texture_roots.contains(&root) {
+                        texture_roots.push(root);
+                    }
+                }
+                let load_opts = LoadOptions::with_texture_roots(texture_roots);
+
+                let result = match load_asset_with_options(&path, load_opts) {
                     Ok(asset) => {
-                        let (resolved_preset, preset_error) =
-                            match resolve_preset_for_asset(&canonical_path) {
-                                Ok(resolved) => (resolved, None),
-                                Err(err) => (
-                                    ResolvedPreset {
-                                        preset: ValidationPreset::default(),
-                                        source_path: None,
-                                        matched_overrides: Vec::new(),
-                                    },
-                                    Some(format!(
-                                        "Failed to parse .meshwatch.toml (using default): {err}"
-                                    )),
-                                ),
-                            };
                         let report = validate_asset(&asset, &resolved_preset.preset);
                         Ok(LoadedBackgroundAsset {
                             asset,
@@ -459,11 +474,27 @@ impl App {
         self.request_redraw();
     }
 
-    fn load_path(&mut self, path: &Path, frame_camera: bool) -> Result<u64, String> {
+    fn load_path(
+        &mut self,
+        path: &Path,
+        frame_camera: bool,
+        call_texture_roots: &[PathBuf],
+    ) -> Result<u64, String> {
         let canonical = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
-        match load_asset(path) {
+        let resolved = self.resolve_tab_preset(&canonical);
+        let mut texture_roots = resolved.resolved_texture_roots();
+        for root in self
+            .extra_texture_roots
+            .iter()
+            .chain(call_texture_roots.iter())
+        {
+            if !texture_roots.contains(root) {
+                texture_roots.push(root.clone());
+            }
+        }
+        let load_opts = LoadOptions::with_texture_roots(texture_roots);
+        match load_asset_with_options(path, load_opts) {
             Ok(loaded) => {
-                let resolved = self.resolve_tab_preset(&canonical);
                 let report = validate_asset(&loaded, &resolved.preset);
                 Ok(self.apply_loaded_tab(canonical, loaded, resolved, report, frame_camera))
             }
@@ -775,6 +806,7 @@ impl App {
                     "name": tex.name,
                     "width": tex.width,
                     "height": tex.height,
+                    "format": tex.format.label(),
                     "usages": tex.usages,
                     "is_external": tex.is_external,
                     "source_path": tex.source_path,
@@ -840,8 +872,12 @@ impl App {
     fn handle_mcp_command(&mut self, cmd: McpCommand) -> Result<McpToolOutput, String> {
         match cmd {
             McpCommand::GetState => Ok(McpToolOutput::Json(self.state_json())),
-            McpCommand::LoadAsset { path, frame_camera } => {
-                self.load_path(&path, frame_camera)?;
+            McpCommand::LoadAsset {
+                path,
+                frame_camera,
+                texture_roots,
+            } => {
+                self.load_path(&path, frame_camera, &texture_roots)?;
                 Ok(McpToolOutput::Json(self.state_json()))
             }
             McpCommand::AttachTexture {
@@ -980,9 +1016,13 @@ impl App {
             McpCommand::SetValidationRules {
                 max_triangles,
                 warn_triangles,
+                max_vertices,
+                warn_vertices,
                 max_materials,
                 max_texture_resolution,
                 require_watertight,
+                max_non_manifold_edges,
+                max_degenerate_triangles,
                 reset_default,
             } => {
                 if reset_default {
@@ -1005,6 +1045,18 @@ impl App {
                     if let Some(v) = warn_triangles {
                         target_preset.geometry.warn_triangles = v;
                     }
+                    if let Some(v) = max_vertices {
+                        target_preset.geometry.max_vertices = Some(v);
+                        if warn_vertices.is_none()
+                            && let Some(w) = target_preset.geometry.warn_vertices
+                            && w > v
+                        {
+                            target_preset.geometry.warn_vertices = Some(v);
+                        }
+                    }
+                    if let Some(v) = warn_vertices {
+                        target_preset.geometry.warn_vertices = Some(v);
+                    }
                     if let Some(v) = max_materials {
                         target_preset.materials.max_materials = v;
                     }
@@ -1013,6 +1065,13 @@ impl App {
                     }
                     if let Some(v) = require_watertight {
                         target_preset.topology.require_watertight = v;
+                        target_preset.topology.open_edges_severity = None;
+                    }
+                    if let Some(v) = max_non_manifold_edges {
+                        target_preset.topology.max_non_manifold_edges = Some(v);
+                    }
+                    if let Some(v) = max_degenerate_triangles {
+                        target_preset.topology.max_degenerate_triangles = Some(v);
                     }
                     self.revalidate_active_tab();
                 }
@@ -1792,6 +1851,7 @@ impl ApplicationHandler<AppEvent> for App {
 
 struct LaunchArgs {
     initial_paths: Vec<PathBuf>,
+    texture_roots: Vec<PathBuf>,
     mcp_port: Option<u16>,
 }
 
@@ -1802,11 +1862,13 @@ fn is_image_path(path: &Path) -> bool {
             ext.eq_ignore_ascii_case("png")
                 || ext.eq_ignore_ascii_case("jpg")
                 || ext.eq_ignore_ascii_case("jpeg")
+                || ext.eq_ignore_ascii_case("ktx2")
         })
 }
 
 fn parse_launch_args() -> LaunchArgs {
     let mut initial_paths = Vec::new();
+    let mut texture_roots = Vec::new();
     let mut mcp_port = std::env::var("MESHWATCH_MCP_PORT")
         .ok()
         .and_then(|s| s.parse::<u16>().ok())
@@ -1826,6 +1888,12 @@ fn parse_launch_args() -> LaunchArgs {
             if let Ok(p) = val.parse::<u16>() {
                 mcp_port = if p == 0 { None } else { Some(p) };
             }
+        } else if arg == "--texture-root" {
+            if let Some(val) = args.next() {
+                texture_roots.push(PathBuf::from(val));
+            }
+        } else if let Some(val) = arg.strip_prefix("--texture-root=") {
+            texture_roots.push(PathBuf::from(val));
         } else if !arg.starts_with('-') {
             initial_paths.push(PathBuf::from(arg));
         }
@@ -1833,6 +1901,7 @@ fn parse_launch_args() -> LaunchArgs {
 
     LaunchArgs {
         initial_paths,
+        texture_roots,
         mcp_port,
     }
 }
@@ -1860,6 +1929,11 @@ fn main() {
             },
         );
 
-    let mut app = App::new(args.initial_paths, active_port, event_loop.create_proxy());
+    let mut app = App::new(
+        args.initial_paths,
+        args.texture_roots,
+        active_port,
+        event_loop.create_proxy(),
+    );
     event_loop.run_app(&mut app).expect("event loop error");
 }

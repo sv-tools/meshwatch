@@ -29,37 +29,88 @@ Prebuilt tarballs, SHA-256 checksums, keyless Cosign bundles, and SLSA build pro
 
 ```bash
 # Validate against default rules or project `.meshwatch.toml`
-cargo run -p mw-cli -- check assets/cube_valid.glb
+meshwatch-cli check assets/cube_valid.glb
 
-# Batch-validate an entire directory recursively (exits 1 on any failure)
-cargo run -p mw-cli -- check assets/ --recursive
+# Batch-validate an entire directory recursively (parallel via rayon; exits 1 on failure)
+meshwatch-cli check assets/ --recursive
 
-# Override budgets or supply a custom preset
-cargo run -p mw-cli -- check assets/cube_valid.glb --budget 12000 --preset presets/default_game_asset.toml
+# Override budgets, vertex/topology limits, or external texture roots
+meshwatch-cli check assets/ \
+  -r \
+  --budget 12000 \
+  --max-vertices 20000 \
+  --max-non-manifold-edges 0 \
+  --max-degenerate-triangles 40 \
+  --texture-root assets/hd \
+  --allow-open-edges \
+  --strict
 
-# Machine-readable JSON output
-cargo run -p mw-cli -- check assets/cube_valid.glb --json
+# Machine-readable JSON output (unified {preset, total, passed, warned, failed, results} schema for 1 or N files)
+meshwatch-cli check assets/cube_valid.glb --json
 
-# Detailed geometry / material / texture / VRAM / animation dump
-cargo run -p mw-cli -- inspect assets/cube_valid.glb
+# Detailed geometry / material / texture (incl. KTX2 BCn formats) / VRAM / animation dump
+meshwatch-cli inspect assets/cube_valid.glb --texture-root assets/hd
 
 # Convert / repack into self-contained .glb or .obj / .stl / .ply
-cargo run -p mw-cli -- convert assets/cube_valid.glb out.obj
+meshwatch-cli convert assets/cube_valid.glb out.obj
+```
+
+### Project Configuration (`.meshwatch.toml`)
+
+Place a `.meshwatch.toml` at your repository root (auto-discovered walking up to `.git`) to configure per-asset-type budgets and external texture roots for both `meshwatch-cli` and `meshwatch` (including MCP `load_asset`). Unknown keys are rejected with a clear parse error naming the file and field.
+
+```toml
+name = "Project Base"
+
+[orientation]
+# Informational convention labels (verified visually in the viewer); min/max dimensions are actively checked.
+expected_up = "Y"
+expected_front = "+Z"
+units = "meters"
+min_dimension_meters = 0.01
+max_dimension_meters = 100.0
+
+[geometry]
+warn_triangles = 10000
+max_triangles = 12000
+warn_vertices = 12000
+max_vertices = 16000
+
+[topology]
+require_watertight = true
+# Optional explicit open-edge severity: "off" | "warn" | "fail" (defaults to "fail" when require_watertight=true, "off" when false)
+# open_edges_severity = "warn"
+max_non_manifold_edges = 0
+max_degenerate_triangles = 40
+
+[textures]
+max_resolution = 2048
+# Directories (relative to .meshwatch.toml; globs supported) searched for external PNG/JPG/KTX2 URIs
+search_roots = ["assets/hd"]
+
+[[overrides]]
+glob = "**/*_lod1.glb"
+name = "LOD1"
+[overrides.geometry]
+max_triangles = 4000
+max_vertices = 6000
+[overrides.topology]
+require_watertight = false
 ```
 
 ### Native Viewer (`mw-app` / `meshwatch`)
 
 ```bash
-# Launch with one or more .glb/.gltf files (or launch bare and drag-and-drop)
-cargo run -p mw-app -- assets/cube_valid.glb
+# Launch with one or more .glb/.gltf files and optional extra texture search roots
+meshwatch --texture-root assets/hd assets/cube_valid.glb
 ```
 
 #### Viewer Controls & Features
 - **Left Drag**: Orbit camera · **Right / Middle / Shift+Left Drag**: Pan · **Scroll**: Zoom
-- **Drag & Drop**: Drop `.glb`/`.gltf` models or external `.png`/`.jpg` PBR textures directly into the window
+- **Drag & Drop**: Drop `.glb`/`.gltf` models or external `.png`/`.jpg`/`.ktx2` (uncompressed GPU BC1/BC3/BC4/BC5/BC7/RGBA8) PBR textures directly into the window
 - **`1`–`0` & `U`**: Switch render channels (`1` PBR Lit, `2` Base Color, `3` Normal, `4` Metallic, `5` Roughness, `6` Emissive, `7` AO, `8` UVs, `9` Clay, `0` Backfaces, `U` UV Checker)
 - **`W` / `G` / `B` / `O`**: Toggle Wireframe, 1m Floor Grid, 3D Bounding Box, and Open (red) + Non-Manifold (amber) Edge overlays
-- **`Space` / `P` / `R` / `I`**: Toggle Turntable spin, Play/Pause glTF animations, Re-frame camera, and collapse/expand Inspector
+- **`Space` / `P` / `R` / `I`**: Toggle Turntable spin, Play/Pause GPU-skinned glTF animations, Re-frame camera, and collapse/expand Inspector
 - **Compare & Hot Reload**: Split-screen LOD comparison with locked cameras & live deltas, automatic file-watching (`Auto-reload`), `.meshwatch.toml` per-project glob budgets, and one-click PNG **Validation Report Card** export (`Card` button or `File → Export ▸`)
 
 ## MCP Server (AI Agent Control + Screenshots)

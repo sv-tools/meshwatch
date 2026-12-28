@@ -15,7 +15,7 @@ fn cli_bin() -> &'static str {
 }
 
 #[test]
-fn single_file_check_preserves_existing_format_and_exit_code() {
+fn single_file_check_preserves_existing_format_and_unified_json_envelope() {
     let valid = workspace_root().join("assets/cube_valid.glb");
     let out = Command::new(cli_bin())
         .args(["check", valid.to_str().unwrap()])
@@ -29,6 +29,23 @@ fn single_file_check_preserves_existing_format_and_exit_code() {
     let stdout = String::from_utf8_lossy(&out.stdout);
     assert!(stdout.contains("meshwatch check:"));
     assert!(stdout.contains("Result: [PASS]"));
+
+    // Single-file --json uses the exact same {preset, total, passed, warned, failed, results} layout as batch
+    let out_json = Command::new(cli_bin())
+        .args(["check", "--json", valid.to_str().unwrap()])
+        .output()
+        .expect("run meshwatch-cli check --json");
+    assert!(out_json.status.success());
+    let parsed: serde_json::Value =
+        serde_json::from_slice(&out_json.stdout).expect("parse single-file JSON");
+    assert_eq!(parsed["total"], 1);
+    assert_eq!(parsed["passed"], 1);
+    assert_eq!(parsed["warned"], 0);
+    assert_eq!(parsed["failed"], 0);
+    let results = parsed["results"].as_array().expect("results array");
+    assert_eq!(results.len(), 1);
+    assert_eq!(results[0]["asset"], "cube_valid.glb");
+    assert_eq!(results[0]["status"], "pass");
 }
 
 #[test]
@@ -147,19 +164,19 @@ require_metallic_roughness = false
     .unwrap();
 
     let out = Command::new(cli_bin())
-        .args(["check", "-r", "--json", tmp.to_str().unwrap()])
+        .args(["check", "-r", "--strict", "--json", tmp.to_str().unwrap()])
         .output()
         .expect("run batch check with .meshwatch.toml");
     assert!(
         out.status.success(),
-        "expected both assets to pass under .meshwatch.toml; stdout={} stderr={}",
+        "expected both assets to pass cleanly under --strict; stdout={} stderr={}",
         String::from_utf8_lossy(&out.stdout),
         String::from_utf8_lossy(&out.stderr)
     );
     let parsed: serde_json::Value = serde_json::from_slice(&out.stdout).expect("parse json");
     assert_eq!(parsed["total"], 2);
-    assert_eq!(parsed["passed"], 1);
-    assert_eq!(parsed["warned"], 1);
+    assert_eq!(parsed["passed"], 2);
+    assert_eq!(parsed["warned"], 0);
     assert_eq!(parsed["failed"], 0);
     assert_eq!(parsed["preset"], "auto (.meshwatch.toml)");
     let results = parsed["results"].as_array().unwrap();
@@ -180,6 +197,18 @@ require_metallic_roughness = false
         .output()
         .expect("run single check with --budget override");
     assert_eq!(out_override.status.code(), Some(1));
+
+    // Explicit --max-vertices 12 fails cube.glb (24 vertices)
+    let out_verts = Command::new(cli_bin())
+        .args([
+            "check",
+            "--max-vertices",
+            "12",
+            props_dir.join("cube.glb").to_str().unwrap(),
+        ])
+        .output()
+        .expect("run single check with --max-vertices");
+    assert_eq!(out_verts.status.code(), Some(1));
 
     let _ = std::fs::remove_dir_all(&tmp);
 }

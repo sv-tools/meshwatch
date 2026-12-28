@@ -83,6 +83,7 @@ pub enum McpCommand {
     LoadAsset {
         path: PathBuf,
         frame_camera: bool,
+        texture_roots: Vec<PathBuf>,
     },
     AttachTexture {
         path: PathBuf,
@@ -121,9 +122,13 @@ pub enum McpCommand {
     SetValidationRules {
         max_triangles: Option<usize>,
         warn_triangles: Option<usize>,
+        max_vertices: Option<usize>,
+        warn_vertices: Option<usize>,
         max_materials: Option<usize>,
         max_texture_resolution: Option<u32>,
         require_watertight: Option<bool>,
+        max_non_manifold_edges: Option<usize>,
+        max_degenerate_triangles: Option<usize>,
         reset_default: bool,
     },
     TakeScreenshot {
@@ -399,9 +404,20 @@ fn parse_tool_call(name: &str, args: &Value) -> Result<McpCommand, String> {
                 .get("frame_camera")
                 .and_then(Value::as_bool)
                 .unwrap_or(true);
+            let texture_roots = args
+                .get("texture_roots")
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(Value::as_str)
+                        .map(PathBuf::from)
+                        .collect()
+                })
+                .unwrap_or_default();
             Ok(McpCommand::LoadAsset {
                 path: PathBuf::from(path),
                 frame_camera,
+                texture_roots,
             })
         }
         "attach_texture" => {
@@ -503,6 +519,14 @@ fn parse_tool_call(name: &str, args: &Value) -> Result<McpCommand, String> {
                 .get("warn_triangles")
                 .and_then(Value::as_u64)
                 .map(|v| v as usize),
+            max_vertices: args
+                .get("max_vertices")
+                .and_then(Value::as_u64)
+                .map(|v| v as usize),
+            warn_vertices: args
+                .get("warn_vertices")
+                .and_then(Value::as_u64)
+                .map(|v| v as usize),
             max_materials: args
                 .get("max_materials")
                 .and_then(Value::as_u64)
@@ -512,6 +536,14 @@ fn parse_tool_call(name: &str, args: &Value) -> Result<McpCommand, String> {
                 .and_then(Value::as_u64)
                 .map(|v| v as u32),
             require_watertight: args.get("require_watertight").and_then(Value::as_bool),
+            max_non_manifold_edges: args
+                .get("max_non_manifold_edges")
+                .and_then(Value::as_u64)
+                .map(|v| v as usize),
+            max_degenerate_triangles: args
+                .get("max_degenerate_triangles")
+                .and_then(Value::as_u64)
+                .map(|v| v as usize),
             reset_default: args
                 .get("reset_default")
                 .and_then(Value::as_bool)
@@ -557,6 +589,11 @@ fn tool_definitions() -> Value {
                     "frame_camera": {
                         "type": "boolean",
                         "description": "Auto-frame the camera around the newly loaded asset (default true)."
+                    },
+                    "texture_roots": {
+                        "type": "array",
+                        "items": { "type": "string" },
+                        "description": "Optional extra root directories searched for external texture URIs (in addition to [textures] search_roots in .meshwatch.toml)."
                     }
                 },
                 "required": ["path"],
@@ -717,9 +754,13 @@ fn tool_definitions() -> Value {
                 "properties": {
                     "max_triangles": { "type": "integer", "minimum": 1 },
                     "warn_triangles": { "type": "integer", "minimum": 1 },
+                    "max_vertices": { "type": "integer", "minimum": 1 },
+                    "warn_vertices": { "type": "integer", "minimum": 1 },
                     "max_materials": { "type": "integer", "minimum": 1 },
                     "max_texture_resolution": { "type": "integer", "minimum": 16 },
                     "require_watertight": { "type": "boolean" },
+                    "max_non_manifold_edges": { "type": "integer", "minimum": 0 },
+                    "max_degenerate_triangles": { "type": "integer", "minimum": 0 },
                     "reset_default": {
                         "type": "boolean",
                         "description": "Reset all rules back to the default game asset preset."

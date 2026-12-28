@@ -1,5 +1,5 @@
-use crate::asset::LoadedAsset;
-use crate::preset::ValidationPreset;
+use crate::asset::{LoadedAsset, TopologyStats};
+use crate::preset::{RuleSeverity, ValidationPreset};
 use crate::topology::analyze_topology;
 use serde::{Deserialize, Serialize};
 
@@ -46,14 +46,29 @@ impl ValidationReport {
 
 /// Validates a loaded asset against a validation preset.
 pub fn validate_asset(asset: &LoadedAsset, preset: &ValidationPreset) -> ValidationReport {
-    let checks = vec![
-        check_triangles(asset, preset),
-        check_topology(asset, preset),
-        check_materials(asset, preset),
-        check_texture_resolution(asset, preset),
-        check_pbr_maps(asset, preset),
-        check_orientation_and_scale(asset, preset),
-    ];
+    let mut checks = Vec::with_capacity(9);
+    checks.push(check_triangles(asset, preset));
+    if preset.geometry.max_vertices.is_some() || preset.geometry.warn_vertices.is_some() {
+        checks.push(check_vertices(asset, preset));
+    }
+
+    let topo = if (preset.topology.weld_epsilon_meters - 1e-4).abs() > f32::EPSILON {
+        analyze_topology(&asset.primitives, preset.topology.weld_epsilon_meters)
+    } else {
+        asset.metrics.topology.clone()
+    };
+    checks.push(check_topology(&topo, preset));
+    if let Some(limit) = preset.topology.max_non_manifold_edges {
+        checks.push(check_non_manifold_edges(&topo, limit));
+    }
+    if let Some(limit) = preset.topology.max_degenerate_triangles {
+        checks.push(check_degenerate_triangles(&topo, limit));
+    }
+
+    checks.push(check_materials(asset, preset));
+    checks.push(check_texture_resolution(asset, preset));
+    checks.push(check_pbr_maps(asset, preset));
+    checks.push(check_orientation_and_scale(asset, preset));
 
     let overall = checks
         .iter()
@@ -100,24 +115,73 @@ fn check_triangles(asset: &LoadedAsset, preset: &ValidationPreset) -> CheckResul
     }
 }
 
-fn check_topology(asset: &LoadedAsset, preset: &ValidationPreset) -> CheckResult {
-    let topo = if (preset.topology.weld_epsilon_meters - 1e-4).abs() > f32::EPSILON {
-        analyze_topology(&asset.primitives, preset.topology.weld_epsilon_meters)
-    } else {
-        asset.metrics.topology.clone()
+fn check_vertices(asset: &LoadedAsset, preset: &ValidationPreset) -> CheckResult {
+    let verts = asset.metrics.vertex_count;
+    let max = preset.geometry.max_vertices;
+    let warn = preset.geometry.warn_vertices;
+
+    let (status, summary) = match (warn, max) {
+        (_, Some(m)) if verts > m => (
+            CheckStatus::Fail,
+            format!("{verts} verts exceeds hard budget ({m})"),
+        ),
+        (Some(w), Some(m)) if verts > w => (
+            CheckStatus::Warn,
+            format!("{verts} verts exceeds soft warning ({w}), hard limit {m}"),
+        ),
+        (Some(w), None) if verts > w => (
+            CheckStatus::Warn,
+            format!("{verts} verts exceeds soft warning ({w})"),
+        ),
+        (_, Some(m)) => (CheckStatus::Pass, format!("{verts} / {m} verts")),
+        (Some(w), None) => (CheckStatus::Pass, format!("{verts} verts (warn > {w})")),
+        (None, None) => (CheckStatus::Pass, format!("{verts} verts")),
     };
 
+    CheckResult {
+        id: "geometry.vertices".to_string(),
+        label: "Vertex Budget".to_string(),
+        status,
+        summary,
+        detail: Some(format!(
+            "{} spatially welded vertices across {} primitive(s)",
+            asset.metrics.topology.welded_vertex_count, asset.metrics.primitive_count
+        )),
+    }
+}
+
+fn check_topology(topo: &TopologyStats, preset: &ValidationPreset) -> CheckResult {
+    let open_sev = preset.topology.effective_open_edges_severity();
+    let dedicated_nm_check = preset.topology.max_non_manifold_edges.is_some();
+
     let (status, summary) = if topo.open_edge_count > 0 {
-        let status = if preset.topology.require_watertight {
-            CheckStatus::Fail
-        } else {
-            CheckStatus::Warn
-        };
-        (
-            status,
-            format!("{} open boundary edge(s) detected", topo.open_edge_count),
-        )
-    } else if topo.non_manifold_edge_count > 0 {
+        match open_sev {
+            RuleSeverity::Fail => (
+                CheckStatus::Fail,
+                format!("{} open boundary edge(s) detected", topo.open_edge_count),
+            ),
+            RuleSeverity::Warn => (
+                CheckStatus::Warn,
+                format!("{} open boundary edge(s) detected", topo.open_edge_count),
+            ),
+            RuleSeverity::Off => {
+                if !dedicated_nm_check && topo.non_manifold_edge_count > 0 {
+                    (
+                        CheckStatus::Warn,
+                        format!(
+                            "{} open edge(s) (allowed), {} non-manifold edge(s)",
+                            topo.open_edge_count, topo.non_manifold_edge_count
+                        ),
+                    )
+                } else {
+                    (
+                        CheckStatus::Pass,
+                        format!("{} open boundary edge(s) (allowed)", topo.open_edge_count),
+                    )
+                }
+            }
+        }
+    } else if !dedicated_nm_check && topo.non_manifold_edge_count > 0 {
         (
             CheckStatus::Warn,
             format!(
@@ -146,6 +210,55 @@ fn check_topology(asset: &LoadedAsset, preset: &ValidationPreset) -> CheckResult
         status,
         summary,
         detail,
+    }
+}
+
+fn check_non_manifold_edges(topo: &TopologyStats, limit: usize) -> CheckResult {
+    let count = topo.non_manifold_edge_count;
+    let (status, summary) = if count > limit {
+        (
+            CheckStatus::Fail,
+            format!("{count} non-manifold edge(s) exceed limit ({limit})"),
+        )
+    } else {
+        (
+            CheckStatus::Pass,
+            format!("{count} / {limit} non-manifold edge(s)"),
+        )
+    };
+
+    CheckResult {
+        id: "topology.non_manifold".to_string(),
+        label: "Non-Manifold Edges".to_string(),
+        status,
+        summary,
+        detail: Some(format!(
+            "{} unique edges analyzed across {} welded vertices",
+            topo.unique_edge_count, topo.welded_vertex_count
+        )),
+    }
+}
+
+fn check_degenerate_triangles(topo: &TopologyStats, limit: usize) -> CheckResult {
+    let count = topo.degenerate_triangle_count;
+    let (status, summary) = if count > limit {
+        (
+            CheckStatus::Fail,
+            format!("{count} degenerate triangle(s) exceed limit ({limit})"),
+        )
+    } else {
+        (
+            CheckStatus::Pass,
+            format!("{count} / {limit} degenerate triangle(s)"),
+        )
+    };
+
+    CheckResult {
+        id: "topology.degenerate_triangles".to_string(),
+        label: "Degenerate Triangles".to_string(),
+        status,
+        summary,
+        detail: Some(format!("{} total triangles analyzed", topo.triangle_count)),
     }
 }
 
@@ -336,7 +449,7 @@ fn check_orientation_and_scale(asset: &LoadedAsset, preset: &ValidationPreset) -
         (
             CheckStatus::Pass,
             format!(
-                "{:.2} x {:.2} x {:.2} m ({}-up, {} front)",
+                "{:.2} x {:.2} x {:.2} m (convention: {}-up, {} front — visual check)",
                 size.x, size.y, size.z, rules.expected_up, rules.expected_front
             ),
         )
@@ -352,7 +465,7 @@ fn check_orientation_and_scale(asset: &LoadedAsset, preset: &ValidationPreset) -
     };
 
     let detail = Some(format!(
-        "Bounds min ({:.2}, {:.2}, {:.2}) to max ({:.2}, {:.2}, {:.2}) m (min dim {:.3} m); Floor Y: {:+.3} m ({floor_note}), XZ origin offset: ({:+.2}, {:+.2}) m",
+        "Bounds min ({:.2}, {:.2}, {:.2}) to max ({:.2}, {:.2}, {:.2}) m (min dim {:.3} m); Floor Y: {:+.3} m ({floor_note}), XZ origin offset: ({:+.2}, {:+.2}) m; orientation ({}-up, {} front) is informational only",
         bounds.min.x,
         bounds.min.y,
         bounds.min.z,
@@ -362,7 +475,9 @@ fn check_orientation_and_scale(asset: &LoadedAsset, preset: &ValidationPreset) -
         min_dim,
         pivot.floor_offset_y,
         pivot.origin_offset_xz[0],
-        pivot.origin_offset_xz[1]
+        pivot.origin_offset_xz[1],
+        rules.expected_up,
+        rules.expected_front
     ));
 
     CheckResult {

@@ -3,6 +3,7 @@ name = "Default Game Asset"
 description = "Meters scale, Y-up, +Z front, <= 12k tris, watertight manifold, single material, <= 2K PBR maps."
 
 [orientation]
+# Informational convention labels (verified visually with the XYZ axes / +Z arrow in the viewer)
 expected_up = "Y"
 expected_front = "+Z"
 units = "meters"

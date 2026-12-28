@@ -997,6 +997,7 @@ fn draw_budget_rules_section(
                     edited.materials.max_materials = 2;
                     edited.textures.max_resolution = 2048;
                     edited.topology.require_watertight = false;
+                    edited.topology.open_edges_severity = None;
                     changed = true;
                 }
                 if ui
@@ -1012,6 +1013,7 @@ fn draw_budget_rules_section(
                     edited.materials.max_materials = 4;
                     edited.textures.max_resolution = 4096;
                     edited.topology.require_watertight = false;
+                    edited.topology.open_edges_severity = None;
                     changed = true;
                 }
             });
@@ -1064,12 +1066,16 @@ fn draw_budget_rules_section(
                     ui.end_row();
                 });
 
-            changed |= ui
+            let watertight_changed = ui
                 .checkbox(
                     &mut edited.topology.require_watertight,
                     "Require watertight mesh (0 open edges)",
                 )
                 .changed();
+            if watertight_changed {
+                edited.topology.open_edges_severity = None;
+                changed = true;
+            }
 
             if changed {
                 if edited.geometry.warn_triangles > edited.geometry.max_triangles {

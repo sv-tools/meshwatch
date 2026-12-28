@@ -2,7 +2,8 @@ use crate::camera::OrbitCamera;
 use bytemuck::{Pod, Zeroable};
 use egui_wgpu::ScreenDescriptor;
 use mw_core::{
-    AnimationScratch, BoundingBox, FxBuildHasher, LoadedAsset, MaterialInfo, TextureData, Vertex,
+    AnimationScratch, BoundingBox, FxBuildHasher, LoadedAsset, MaterialInfo, TextureData,
+    TexturePixelFormat, Vertex,
 };
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -363,6 +364,7 @@ pub struct Renderer {
     sampler: wgpu::Sampler,
     fallback_white: wgpu::TextureView,
     fallback_normal: wgpu::TextureView,
+    supports_bc_textures: bool,
 
     mesh_pipeline_culled: wgpu::RenderPipeline,
     mesh_pipeline_double_sided: wgpu::RenderPipeline,
@@ -391,8 +393,17 @@ impl Renderer {
         }))
         .map_err(|e| format!("failed to acquire GPU adapter: {e}"))?;
 
+        let supports_bc_textures = adapter
+            .features()
+            .contains(wgpu::Features::TEXTURE_COMPRESSION_BC);
+        let required_features = if supports_bc_textures {
+            wgpu::Features::TEXTURE_COMPRESSION_BC
+        } else {
+            wgpu::Features::empty()
+        };
         let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
             label: Some("meshwatch-device"),
+            required_features,
             ..Default::default()
         }))
         .map_err(|e| format!("failed to create GPU device: {e}"))?;
@@ -685,6 +696,7 @@ impl Renderer {
             sampler,
             fallback_white,
             fallback_normal,
+            supports_bc_textures,
             mesh_pipeline_culled,
             mesh_pipeline_double_sided,
             line_pipeline,
@@ -717,7 +729,14 @@ impl Renderer {
         let mut srgb_views: Vec<wgpu::TextureView> = Vec::with_capacity(asset.textures.len());
         let mut linear_views: Vec<wgpu::TextureView> = Vec::with_capacity(asset.textures.len());
         for t in &asset.textures {
-            let (linear, srgb) = upload_texture_shared_views(&self.device, &self.queue, t);
+            let (linear, srgb) = upload_texture_shared_views(
+                &self.device,
+                &self.queue,
+                t,
+                self.supports_bc_textures,
+                &self.fallback_white,
+                &self.fallback_normal,
+            );
             linear_views.push(linear);
             srgb_views.push(srgb);
         }
@@ -1101,6 +1120,19 @@ impl Renderer {
         srgb_views: &[wgpu::TextureView],
         linear_views: &[wgpu::TextureView],
     ) -> wgpu::BindGroup {
+        let has_normal_map = match mat.normal_texture {
+            None => 0u32,
+            Some(idx) => {
+                if textures
+                    .get(idx)
+                    .is_some_and(|t| t.format.is_two_channel_normal())
+                {
+                    2u32
+                } else {
+                    1u32
+                }
+            }
+        };
         let uniform = MaterialUniform {
             base_color_factor: mat.base_color_factor,
             emissive_factor: [
@@ -1111,7 +1143,7 @@ impl Renderer {
             ],
             metallic_factor: mat.metallic_factor,
             roughness_factor: mat.roughness_factor,
-            has_normal_map: u32::from(mat.normal_texture.is_some()),
+            has_normal_map,
             _pad: 0,
         };
         let uniform_buf = self
@@ -1143,12 +1175,13 @@ impl Renderer {
                         lower.contains("orm") || lower.contains("arm") || lower.contains("rma")
                     });
                     name_is_orm
-                        || t.rgba8
-                            .as_chunks::<4>()
-                            .0
-                            .iter()
-                            .take(64)
-                            .any(|px| px[0] > 0)
+                        || (t.format == TexturePixelFormat::Rgba8
+                            && t.rgba8
+                                .as_chunks::<4>()
+                                .0
+                                .iter()
+                                .take(64)
+                                .any(|px| px[0] > 0))
                 })
             })
         });
@@ -1791,27 +1824,87 @@ fn create_solid_texture(
     texture.create_view(&wgpu::TextureViewDescriptor::default())
 }
 
-/// Uploads a texture once and returns both Linear (`Rgba8Unorm`) and sRGB (`Rgba8UnormSrgb`)
-/// views aliasing the same underlying GPU texture allocation.
+/// Uploads a texture once and returns both Linear and sRGB views aliasing the same underlying
+/// GPU texture allocation. Supports uncompressed RGBA8 as well as native GPU BC1/BC3/BC4/BC5/BC7
+/// KTX2 textures when the adapter exposes `TEXTURE_COMPRESSION_BC`.
 fn upload_texture_shared_views(
     device: &wgpu::Device,
     queue: &wgpu::Queue,
     tex: &TextureData,
+    supports_bc: bool,
+    fallback_white: &wgpu::TextureView,
+    fallback_normal: &wgpu::TextureView,
 ) -> (wgpu::TextureView, wgpu::TextureView) {
+    if tex.format.is_block_compressed() && !supports_bc {
+        let fb = if tex.format.is_two_channel_normal() {
+            fallback_normal.clone()
+        } else {
+            fallback_white.clone()
+        };
+        return (fb.clone(), fb);
+    }
+
+    let (base_fmt, srgb_fmt) = match tex.format {
+        TexturePixelFormat::Rgba8 => (
+            wgpu::TextureFormat::Rgba8Unorm,
+            Some(wgpu::TextureFormat::Rgba8UnormSrgb),
+        ),
+        TexturePixelFormat::Bc1RgbaUnorm | TexturePixelFormat::Bc1RgbaUnormSrgb => (
+            wgpu::TextureFormat::Bc1RgbaUnorm,
+            Some(wgpu::TextureFormat::Bc1RgbaUnormSrgb),
+        ),
+        TexturePixelFormat::Bc3RgbaUnorm | TexturePixelFormat::Bc3RgbaUnormSrgb => (
+            wgpu::TextureFormat::Bc3RgbaUnorm,
+            Some(wgpu::TextureFormat::Bc3RgbaUnormSrgb),
+        ),
+        TexturePixelFormat::Bc4RUnorm => (wgpu::TextureFormat::Bc4RUnorm, None),
+        TexturePixelFormat::Bc5RgUnorm => (wgpu::TextureFormat::Bc5RgUnorm, None),
+        TexturePixelFormat::Bc7RgbaUnorm | TexturePixelFormat::Bc7RgbaUnormSrgb => (
+            wgpu::TextureFormat::Bc7RgbaUnorm,
+            Some(wgpu::TextureFormat::Bc7RgbaUnormSrgb),
+        ),
+    };
+
+    let (tex_w, tex_h, bpr, rpi) = if tex.format.is_block_compressed() {
+        let bx = tex.width.max(1).div_ceil(4);
+        let by = tex.height.max(1).div_ceil(4);
+        (bx * 4, by * 4, bx * tex.format.block_size_bytes(), by)
+    } else {
+        let w = tex.width.max(1);
+        let h = tex.height.max(1);
+        (w, h, 4 * w, h)
+    };
+
+    let expected_bytes = (bpr as usize) * (rpi as usize);
+    if tex.rgba8.len() < expected_bytes {
+        let fb = if tex.format.is_two_channel_normal() {
+            fallback_normal.clone()
+        } else {
+            fallback_white.clone()
+        };
+        return (fb.clone(), fb);
+    }
+
     let size = wgpu::Extent3d {
-        width: tex.width.max(1),
-        height: tex.height.max(1),
+        width: tex_w,
+        height: tex_h,
         depth_or_array_layers: 1,
     };
+    let view_formats_arr = srgb_fmt.map(|f| [f]);
+    let view_formats: &[wgpu::TextureFormat] = match &view_formats_arr {
+        Some(arr) => arr.as_slice(),
+        None => &[],
+    };
+
     let texture = device.create_texture(&wgpu::TextureDescriptor {
         label: tex.name.as_deref(),
         size,
         mip_level_count: 1,
         sample_count: 1,
         dimension: wgpu::TextureDimension::D2,
-        format: wgpu::TextureFormat::Rgba8Unorm,
+        format: base_fmt,
         usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
-        view_formats: &[wgpu::TextureFormat::Rgba8UnormSrgb],
+        view_formats,
     });
     queue.write_texture(
         wgpu::TexelCopyTextureInfo {
@@ -1820,22 +1913,25 @@ fn upload_texture_shared_views(
             origin: wgpu::Origin3d::ZERO,
             aspect: wgpu::TextureAspect::All,
         },
-        &tex.rgba8,
+        &tex.rgba8[..expected_bytes],
         wgpu::TexelCopyBufferLayout {
             offset: 0,
-            bytes_per_row: Some(4 * tex.width),
-            rows_per_image: Some(tex.height),
+            bytes_per_row: Some(bpr),
+            rows_per_image: Some(rpi),
         },
         size,
     );
     let linear_view = texture.create_view(&wgpu::TextureViewDescriptor {
-        format: Some(wgpu::TextureFormat::Rgba8Unorm),
+        format: Some(base_fmt),
         ..Default::default()
     });
-    let srgb_view = texture.create_view(&wgpu::TextureViewDescriptor {
-        format: Some(wgpu::TextureFormat::Rgba8UnormSrgb),
-        ..Default::default()
-    });
+    let srgb_view = match srgb_fmt {
+        Some(sf) => texture.create_view(&wgpu::TextureViewDescriptor {
+            format: Some(sf),
+            ..Default::default()
+        }),
+        None => linear_view.clone(),
+    };
     (linear_view, srgb_view)
 }
 

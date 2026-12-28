@@ -88,13 +88,79 @@ pub enum TextureUsage {
     Emissive,
 }
 
-/// Decoded RGBA8 image texture alongside its original dimensions and PBR usages.
+/// Pixel or GPU block-compressed format stored in [`TextureData::rgba8`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TexturePixelFormat {
+    #[default]
+    Rgba8,
+    Bc1RgbaUnorm,
+    Bc1RgbaUnormSrgb,
+    Bc3RgbaUnorm,
+    Bc3RgbaUnormSrgb,
+    Bc4RUnorm,
+    Bc5RgUnorm,
+    Bc7RgbaUnorm,
+    Bc7RgbaUnormSrgb,
+}
+
+impl TexturePixelFormat {
+    pub fn is_block_compressed(self) -> bool {
+        !matches!(self, Self::Rgba8)
+    }
+
+    pub fn is_two_channel_normal(self) -> bool {
+        matches!(self, Self::Bc5RgUnorm)
+    }
+
+    pub fn block_size_bytes(self) -> u32 {
+        match self {
+            Self::Rgba8 => 4,
+            Self::Bc1RgbaUnorm | Self::Bc1RgbaUnormSrgb | Self::Bc4RUnorm => 8,
+            Self::Bc3RgbaUnorm
+            | Self::Bc3RgbaUnormSrgb
+            | Self::Bc5RgUnorm
+            | Self::Bc7RgbaUnorm
+            | Self::Bc7RgbaUnormSrgb => 16,
+        }
+    }
+
+    pub fn mip0_byte_size(self, width: u32, height: u32) -> u64 {
+        let w = width.max(1) as u64;
+        let h = height.max(1) as u64;
+        if self.is_block_compressed() {
+            let bx = w.div_ceil(4);
+            let by = h.div_ceil(4);
+            bx * by * (self.block_size_bytes() as u64)
+        } else {
+            w * h * 4
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Rgba8 => "RGBA8",
+            Self::Bc1RgbaUnorm => "BC1",
+            Self::Bc1RgbaUnormSrgb => "BC1 sRGB",
+            Self::Bc3RgbaUnorm => "BC3",
+            Self::Bc3RgbaUnormSrgb => "BC3 sRGB",
+            Self::Bc4RUnorm => "BC4",
+            Self::Bc5RgUnorm => "BC5",
+            Self::Bc7RgbaUnorm => "BC7",
+            Self::Bc7RgbaUnormSrgb => "BC7 sRGB",
+        }
+    }
+}
+
+/// Decoded RGBA8 or GPU block-compressed (KTX2 BCn) image texture alongside metadata and usages.
 #[derive(Debug, Clone)]
 pub struct TextureData {
     pub index: usize,
     pub name: Option<String>,
     pub width: u32,
     pub height: u32,
+    pub format: TexturePixelFormat,
+    /// Raw mip-0 pixel data: RGBA8 bytes when `format == Rgba8`, or raw GPU block bytes for BCn KTX2.
     pub rgba8: Vec<u8>,
     pub usages: Vec<TextureUsage>,
     pub source_path: Option<PathBuf>,
@@ -194,7 +260,7 @@ impl MemoryFootprint {
         let texture_bytes: u64 = textures
             .iter()
             .map(|t| {
-                let base = (t.width as u64) * (t.height as u64) * 4;
+                let base = t.format.mip0_byte_size(t.width, t.height);
                 base + (base / 3)
             })
             .sum();

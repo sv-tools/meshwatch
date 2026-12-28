@@ -104,3 +104,222 @@ fn tight_budget_override_fails_triangle_and_texture_checks() {
         .unwrap();
     assert_eq!(tex_check.status, CheckStatus::Fail);
 }
+
+#[test]
+fn vertex_limits_and_allowed_open_edges_and_topology_caps_work() {
+    use mw_core::{RuleSeverity, resolve_preset_for_asset};
+
+    // 1. Vertex limits (cube_valid.glb has 24 vertices)
+    let cube = load_asset(workspace_root().join("assets/cube_valid.glb")).unwrap();
+    let mut preset = ValidationPreset::default();
+    preset.geometry.warn_vertices = Some(20);
+    preset.geometry.max_vertices = Some(30);
+    let warn_rep = validate_asset(&cube, &preset);
+    let v_check = warn_rep
+        .checks
+        .iter()
+        .find(|c| c.id == "geometry.vertices")
+        .unwrap();
+    assert_eq!(v_check.status, CheckStatus::Warn);
+
+    preset.geometry.max_vertices = Some(16);
+    let fail_rep = validate_asset(&cube, &preset);
+    let v_check_fail = fail_rep
+        .checks
+        .iter()
+        .find(|c| c.id == "geometry.vertices")
+        .unwrap();
+    assert_eq!(v_check_fail.status, CheckStatus::Fail);
+
+    // 2. require_watertight = false passes open edges cleanly (instead of warning),
+    //    while explicit open_edges_severity = Warn still warns.
+    let open_box = load_asset(workspace_root().join("assets/open_box_issues.glb")).unwrap();
+    let mut allow_open = ValidationPreset::default();
+    allow_open.topology.require_watertight = false;
+    allow_open.materials.max_materials = 2;
+    allow_open.textures.require_base_color = false;
+    allow_open.textures.require_normal = false;
+    allow_open.textures.require_metallic_roughness = false;
+    let pass_rep = validate_asset(&open_box, &allow_open);
+    assert_eq!(pass_rep.overall, CheckStatus::Pass, "{pass_rep:#?}");
+    let topo = pass_rep
+        .checks
+        .iter()
+        .find(|c| c.id == "topology.watertight")
+        .unwrap();
+    assert_eq!(topo.status, CheckStatus::Pass);
+    assert!(topo.summary.contains("allowed"));
+
+    allow_open.topology.open_edges_severity = Some(RuleSeverity::Warn);
+    let warn_open_rep = validate_asset(&open_box, &allow_open);
+    assert_eq!(warn_open_rep.overall, CheckStatus::Warn);
+
+    // 3. max_non_manifold_edges and max_degenerate_triangles work independently of require_watertight
+    let mut synthetic = open_box.clone();
+    synthetic.metrics.topology.non_manifold_edge_count = 5;
+    synthetic.metrics.topology.degenerate_triangle_count = 12;
+    allow_open.topology.open_edges_severity = None;
+    allow_open.topology.max_non_manifold_edges = Some(0);
+    allow_open.topology.max_degenerate_triangles = Some(10);
+    let topo_cap_rep = validate_asset(&synthetic, &allow_open);
+    assert_eq!(topo_cap_rep.overall, CheckStatus::Fail);
+    assert_eq!(
+        topo_cap_rep
+            .checks
+            .iter()
+            .find(|c| c.id == "topology.non_manifold")
+            .unwrap()
+            .status,
+        CheckStatus::Fail
+    );
+    assert_eq!(
+        topo_cap_rep
+            .checks
+            .iter()
+            .find(|c| c.id == "topology.degenerate_triangles")
+            .unwrap()
+            .status,
+        CheckStatus::Fail
+    );
+
+    // 4. Orientation check explicitly notes convention / informational status
+    let orient = pass_rep
+        .checks
+        .iter()
+        .find(|c| c.id == "orientation.scale")
+        .unwrap();
+    assert!(orient.summary.contains("convention:"));
+    assert!(orient.detail.as_deref().unwrap().contains("informational"));
+
+    // 5. Unknown key in .meshwatch.toml is rejected with key + file path
+    let tmp = std::env::temp_dir().join("meshwatch_unknown_key_test");
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(tmp.join(".git")).unwrap();
+    let cfg = tmp.join(".meshwatch.toml");
+    std::fs::write(&cfg, "[geometry]\nmax_triangels = 5000\n").unwrap();
+    let dummy = tmp.join("asset.glb");
+    std::fs::write(&dummy, b"").unwrap();
+    let err = resolve_preset_for_asset(&dummy).unwrap_err();
+    let msg = err.to_string();
+    assert!(msg.contains("max_triangels"), "unexpected error: {msg}");
+    assert!(msg.contains(".meshwatch.toml"), "unexpected error: {msg}");
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn texture_search_roots_resolve_external_ktx2_for_metadata_and_gpu_load() {
+    use mw_core::{
+        LoadOptions, TexturePixelFormat, ktx2::KTX2_MAGIC, load_asset_with_options,
+        resolve_preset_for_asset,
+    };
+
+    let tmp = std::env::temp_dir().join("meshwatch_ktx2_roots_test");
+    let _ = std::fs::remove_dir_all(&tmp);
+    let models_dir = tmp.join("assets/hd/models/species");
+    let tex_dir = tmp.join("assets/hd/textures/species");
+    std::fs::create_dir_all(tmp.join(".git")).unwrap();
+    std::fs::create_dir_all(&models_dir).unwrap();
+    std::fs::create_dir_all(&tex_dir).unwrap();
+
+    // Write a valid 8x8 BC7 sRGB KTX2 file (4 blocks * 16 bytes = 64 bytes)
+    let mut ktx = vec![0u8; 104];
+    ktx[..12].copy_from_slice(&KTX2_MAGIC);
+    ktx[12..16].copy_from_slice(&146u32.to_le_bytes()); // VK_FORMAT_BC7_SRGB_BLOCK
+    ktx[16..20].copy_from_slice(&1u32.to_le_bytes());
+    ktx[20..24].copy_from_slice(&8u32.to_le_bytes());
+    ktx[24..28].copy_from_slice(&8u32.to_le_bytes());
+    ktx[36..40].copy_from_slice(&1u32.to_le_bytes());
+    ktx[40..44].copy_from_slice(&1u32.to_le_bytes());
+    ktx[44..48].copy_from_slice(&0u32.to_le_bytes()); // uncompressed
+    ktx[80..88].copy_from_slice(&104u64.to_le_bytes());
+    ktx[88..96].copy_from_slice(&64u64.to_le_bytes());
+    ktx[96..104].copy_from_slice(&64u64.to_le_bytes());
+    ktx.extend_from_slice(&[0xAAu8; 64]);
+    std::fs::write(tex_dir.join("hero_albedo.ktx2"), &ktx).unwrap();
+
+    // Write minimal glTF referencing textures/species/hero_albedo.ktx2
+    let mut bin = Vec::new();
+    for p in [[0.0f32, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]] {
+        for f in p {
+            bin.extend_from_slice(&f.to_le_bytes());
+        }
+    }
+    for i in [0u32, 1, 2] {
+        bin.extend_from_slice(&i.to_le_bytes());
+    }
+    std::fs::write(models_dir.join("hero.bin"), &bin).unwrap();
+    let gltf_json = serde_json::json!({
+        "asset": { "version": "2.0" },
+        "scene": 0,
+        "scenes": [{ "nodes": [0] }],
+        "nodes": [{ "mesh": 0 }],
+        "meshes": [{
+            "primitives": [{
+                "attributes": { "POSITION": 0 },
+                "indices": 1,
+                "material": 0
+            }]
+        }],
+        "materials": [{
+            "name": "HeroMat",
+            "pbrMetallicRoughness": {
+                "baseColorTexture": { "index": 0 }
+            }
+        }],
+        "textures": [{ "source": 0 }],
+        "images": [{ "uri": "textures/species/hero_albedo.ktx2" }],
+        "buffers": [{ "uri": "hero.bin", "byteLength": bin.len() }],
+        "bufferViews": [
+            { "buffer": 0, "byteOffset": 0, "byteLength": 36 },
+            { "buffer": 0, "byteOffset": 36, "byteLength": 12 }
+        ],
+        "accessors": [
+            { "bufferView": 0, "componentType": 5126, "count": 3, "type": "VEC3", "min": [0, 0, 0], "max": [1, 1, 0] },
+            { "bufferView": 1, "componentType": 5125, "count": 3, "type": "SCALAR" }
+        ]
+    });
+    let gltf_path = models_dir.join("hero.gltf");
+    std::fs::write(&gltf_path, serde_json::to_vec_pretty(&gltf_json).unwrap()).unwrap();
+
+    // Configure search_roots with a glob in .meshwatch.toml
+    std::fs::write(
+        tmp.join(".meshwatch.toml"),
+        "[textures]\nsearch_roots = [\"assets/*\"]\nmax_resolution = 4\n",
+    )
+    .unwrap();
+
+    let resolved = resolve_preset_for_asset(&gltf_path).unwrap();
+    let roots = resolved.resolved_texture_roots();
+    assert!(!roots.is_empty());
+
+    // Metadata-only load resolves KTX2 header and fails max_resolution=4 (8x8 > 4)
+    let meta_asset = load_asset_with_options(
+        &gltf_path,
+        LoadOptions::metadata_only_with_roots(roots.clone()),
+    )
+    .unwrap();
+    assert!(meta_asset.missing_textures.is_empty());
+    assert_eq!(meta_asset.textures.len(), 1);
+    assert_eq!(meta_asset.textures[0].width, 8);
+    assert_eq!(meta_asset.textures[0].height, 8);
+    assert_eq!(
+        meta_asset.textures[0].format,
+        TexturePixelFormat::Bc7RgbaUnormSrgb
+    );
+    let rep = validate_asset(&meta_asset, &resolved.preset);
+    assert_eq!(
+        rep.checks
+            .iter()
+            .find(|c| c.id == "textures.resolution")
+            .unwrap()
+            .status,
+        CheckStatus::Fail
+    );
+
+    // Full GPU load reads mip0 BC7 payload cleanly
+    let full_asset =
+        load_asset_with_options(&gltf_path, LoadOptions::with_texture_roots(roots)).unwrap();
+    assert_eq!(full_asset.textures[0].rgba8.len(), 64);
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}

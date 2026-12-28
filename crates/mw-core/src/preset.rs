@@ -1,19 +1,40 @@
 use serde::{Deserialize, Serialize};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use thiserror::Error;
 
 #[derive(Debug, Error)]
 pub enum PresetError {
-    #[error("failed to read preset file: {0}")]
-    Io(#[from] std::io::Error),
-    #[error("failed to parse TOML preset: {0}")]
-    Toml(#[from] toml::de::Error),
-    #[error("failed to parse JSON preset: {0}")]
-    Json(#[from] serde_json::Error),
+    #[error("failed to read preset file {path}: {source}")]
+    Io {
+        path: PathBuf,
+        #[source]
+        source: std::io::Error,
+    },
+    #[error("failed to parse TOML config {path}: {source}")]
+    Toml {
+        path: PathBuf,
+        #[source]
+        source: toml::de::Error,
+    },
+    #[error("failed to parse JSON preset {path}: {source}")]
+    Json {
+        path: PathBuf,
+        #[source]
+        source: serde_json::Error,
+    },
+}
+
+/// Severity behavior for configurable validation rules.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum RuleSeverity {
+    Off,
+    Warn,
+    Fail,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub struct ValidationPreset {
     pub name: String,
     pub description: String,
@@ -44,23 +65,34 @@ impl ValidationPreset {
     /// Loads a validation preset from a `.toml` or `.json` file.
     pub fn from_file(path: impl AsRef<Path>) -> Result<Self, PresetError> {
         let path = path.as_ref();
-        let text = std::fs::read_to_string(path)?;
+        let text = std::fs::read_to_string(path).map_err(|source| PresetError::Io {
+            path: path.to_path_buf(),
+            source,
+        })?;
         let ext = path
             .extension()
             .and_then(|s| s.to_str())
             .map(|s| s.to_ascii_lowercase());
         if ext.as_deref() == Some("json") {
-            Ok(serde_json::from_str(&text)?)
+            serde_json::from_str(&text).map_err(|source| PresetError::Json {
+                path: path.to_path_buf(),
+                source,
+            })
         } else {
-            Ok(toml::from_str(&text)?)
+            toml::from_str(&text).map_err(|source| PresetError::Toml {
+                path: path.to_path_buf(),
+                source,
+            })
         }
     }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub struct OrientationRules {
+    /// Informational convention label (e.g. "Y"); not enforced geometrically.
     pub expected_up: String,
+    /// Informational convention label (e.g. "+Z"); not enforced geometrically.
     pub expected_front: String,
     pub units: String,
     pub min_dimension_meters: f32,
@@ -80,10 +112,14 @@ impl Default for OrientationRules {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub struct GeometryRules {
     pub warn_triangles: usize,
     pub max_triangles: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub warn_vertices: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_vertices: Option<usize>,
 }
 
 impl Default for GeometryRules {
@@ -91,15 +127,39 @@ impl Default for GeometryRules {
         Self {
             warn_triangles: 10_000,
             max_triangles: 12_000,
+            warn_vertices: None,
+            max_vertices: None,
         }
     }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub struct TopologyRules {
     pub require_watertight: bool,
     pub weld_epsilon_meters: f32,
+    /// Optional explicit severity for open boundary edges (`"off"`, `"warn"`, `"fail"`).
+    /// When omitted, defaults to `"fail"` if `require_watertight` is true, or `"off"` (allowed) if false.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub open_edges_severity: Option<RuleSeverity>,
+    /// Optional hard limit on non-manifold edges (evaluated independently of `require_watertight`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_non_manifold_edges: Option<usize>,
+    /// Optional hard limit on degenerate/collapsed triangles (evaluated independently of `require_watertight`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_degenerate_triangles: Option<usize>,
+}
+
+impl TopologyRules {
+    pub fn effective_open_edges_severity(&self) -> RuleSeverity {
+        self.open_edges_severity.unwrap_or({
+            if self.require_watertight {
+                RuleSeverity::Fail
+            } else {
+                RuleSeverity::Off
+            }
+        })
+    }
 }
 
 impl Default for TopologyRules {
@@ -107,12 +167,15 @@ impl Default for TopologyRules {
         Self {
             require_watertight: true,
             weld_epsilon_meters: 0.0001,
+            open_edges_severity: None,
+            max_non_manifold_edges: None,
+            max_degenerate_triangles: None,
         }
     }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub struct MaterialRules {
     pub max_materials: usize,
     pub fail_on_excess: bool,
@@ -128,13 +191,16 @@ impl Default for MaterialRules {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub struct TextureRules {
     pub max_resolution: u32,
     pub require_base_color: bool,
     pub require_normal: bool,
     pub require_metallic_roughness: bool,
     pub fail_on_missing_maps: bool,
+    /// Extra directories (relative to `.meshwatch.toml`, glob wildcards supported) searched for external texture URIs.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub search_roots: Vec<String>,
 }
 
 impl Default for TextureRules {
@@ -145,6 +211,7 @@ impl Default for TextureRules {
             require_normal: true,
             require_metallic_roughness: true,
             fail_on_missing_maps: false,
+            search_roots: Vec::new(),
         }
     }
 }

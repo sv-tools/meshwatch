@@ -4,8 +4,9 @@ use crate::animation::{
 };
 use crate::asset::{
     AssetMetrics, BoundingBox, LoadedAsset, MaterialInfo, MemoryFootprint, MeshPrimitive,
-    PivotMetrics, TextureData, TextureUsage, Vertex,
+    PivotMetrics, TextureData, TexturePixelFormat, TextureUsage, Vertex,
 };
+use crate::ktx2;
 use crate::topology::analyze_topology;
 use glam::{Mat3, Mat4, Quat, Vec2, Vec3};
 use gltf::mesh::Mode;
@@ -17,19 +18,23 @@ use thiserror::Error;
 const DEFAULT_WELD_EPSILON: f32 = 1e-4;
 const MAX_ANCESTOR_SEARCH_DEPTH: usize = 6;
 
-/// Controls how much work `load_asset_with_options` performs.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// Controls how much work `load_asset_with_options` performs and where external textures are searched.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LoadOptions {
-    /// When `true` (default), textures are decoded to RGBA8 pixels for GPU rendering / export.
-    /// When `false`, only image headers are parsed to read `(width, height)`, skipping full
-    /// pixel decompression (~50-100x faster for headless CLI validation).
+    /// When `true` (default), textures are decoded to RGBA8 (or mip-0 GPU BCn blocks for KTX2).
+    /// When `false`, only image headers are parsed to read `(width, height)` and format, skipping
+    /// full decompression (~50-100x faster for headless CLI validation).
     pub decode_pixels: bool,
+    /// Extra root directories searched when resolving external texture URIs (checked after the
+    /// model's own directory and before ancestor fallback).
+    pub texture_search_roots: Vec<PathBuf>,
 }
 
 impl Default for LoadOptions {
     fn default() -> Self {
         Self {
             decode_pixels: true,
+            texture_search_roots: Vec::new(),
         }
     }
 }
@@ -37,7 +42,22 @@ impl Default for LoadOptions {
 impl LoadOptions {
     pub const METADATA_ONLY: Self = Self {
         decode_pixels: false,
+        texture_search_roots: Vec::new(),
     };
+
+    pub fn with_texture_roots(roots: Vec<PathBuf>) -> Self {
+        Self {
+            decode_pixels: true,
+            texture_search_roots: roots,
+        }
+    }
+
+    pub fn metadata_only_with_roots(roots: Vec<PathBuf>) -> Self {
+        Self {
+            decode_pixels: false,
+            texture_search_roots: roots,
+        }
+    }
 }
 
 #[derive(Debug, Error)]
@@ -50,6 +70,8 @@ pub enum LoadError {
         #[source]
         source: image::ImageError,
     },
+    #[error("failed to load KTX2 texture {path}: {message}")]
+    Ktx2 { path: PathBuf, message: String },
     #[error("asset contains no renderable triangle primitives")]
     EmptyAsset,
 }
@@ -171,6 +193,7 @@ pub fn attach_external_texture(
         name: tex_name,
         width: decoded.width,
         height: decoded.height,
+        format: decoded.format,
         rgba8: decoded.rgba8,
         usages: vec![usage],
         source_path: Some(path.to_path_buf()),
@@ -222,8 +245,13 @@ fn build_loaded_asset(
     options: LoadOptions,
 ) -> Result<LoadedAsset, LoadError> {
     let base_dir = path.as_deref().and_then(Path::parent);
-    let (mut textures, image_remap, missing_textures) =
-        load_document_images(&document, &buffers, base_dir, options.decode_pixels);
+    let (mut textures, image_remap, missing_textures) = load_document_images(
+        &document,
+        &buffers,
+        base_dir,
+        &options.texture_search_roots,
+        options.decode_pixels,
+    );
 
     let mut materials: Vec<MaterialInfo> = Vec::new();
     for mat in document.materials() {
@@ -398,6 +426,7 @@ fn build_loaded_asset(
 struct DecodedImage {
     width: u32,
     height: u32,
+    format: TexturePixelFormat,
     rgba8: Vec<u8>,
 }
 
@@ -487,6 +516,7 @@ fn load_document_images(
     document: &gltf::Document,
     buffers: &[gltf::buffer::Data],
     base_dir: Option<&Path>,
+    extra_roots: &[PathBuf],
     decode_pixels: bool,
 ) -> (Vec<TextureData>, Vec<Option<usize>>, Vec<String>) {
     let img_count = document.images().len();
@@ -513,8 +543,8 @@ fn load_document_images(
             gltf::image::Source::Uri { uri, .. } => {
                 if let Some(rest) = uri.strip_prefix("data:") {
                     jobs.push(ImageJob::DataUri { tex_name, rest });
-                } else if let Some(dir) = base_dir {
-                    match resolve_external_uri(dir, uri) {
+                } else if base_dir.is_some() || !extra_roots.is_empty() {
+                    match resolve_external_uri(base_dir, extra_roots, uri, decode_pixels) {
                         Some(resolved) => jobs.push(ImageJob::ExternalFile {
                             tex_name,
                             uri: uri.to_string(),
@@ -563,6 +593,7 @@ fn load_document_images(
                     name: tex_name.or(fallback_name),
                     width: decoded.width,
                     height: decoded.height,
+                    format: decoded.format,
                     rgba8: decoded.rgba8,
                     usages: Vec::new(),
                     source_path,
@@ -583,27 +614,60 @@ fn load_document_images(
     (textures, remap, missing)
 }
 
-/// Resolves an external glTF image URI against `base_dir` and up to `MAX_ANCESTOR_SEARCH_DEPTH`
-/// parent directories, falling back from `.ktx2` to sibling `.png` / `.jpg` / `.jpeg`.
-fn resolve_external_uri(base_dir: &Path, uri: &str) -> Option<PathBuf> {
+/// Resolves an external glTF image URI against `base_dir`, explicit `extra_roots`
+/// (from `[textures] search_roots` / `--texture-root`), and up to `MAX_ANCESTOR_SEARCH_DEPTH`
+/// parent directories.
+///
+/// For `.ktx2` URIs:
+/// - In metadata-only mode (`!decode_pixels`), resolves `.ktx2` directly so header dimensions and
+///   format are inspected from the actual file (falling back to sibling `.png`/`.jpg` if absent).
+/// - In full decode mode (`decode_pixels`), prefers directly GPU-loadable uncompressed `.ktx2`
+///   (BC1/BC3/BC4/BC5/BC7/RGBA8), falling back to sibling `.png`/`.jpg` for supercompressed
+///   `.ktx2` files or when only raster siblings exist.
+fn resolve_external_uri(
+    base_dir: Option<&Path>,
+    extra_roots: &[PathBuf],
+    uri: &str,
+    decode_pixels: bool,
+) -> Option<PathBuf> {
     let decoded_uri = percent_decode(uri);
     let rel = Path::new(&decoded_uri);
-    let is_ktx2 = rel
-        .extension()
-        .and_then(|s| s.to_str())
-        .is_some_and(|e| e.eq_ignore_ascii_case("ktx2"));
+    let is_ktx2 = ktx2::is_ktx2_path(rel);
 
-    let mut candidate_roots = Vec::with_capacity(MAX_ANCESTOR_SEARCH_DEPTH + 1);
-    let mut cur = Some(base_dir);
-    for _ in 0..=MAX_ANCESTOR_SEARCH_DEPTH {
-        let Some(dir) = cur else { break };
+    let mut candidate_roots: Vec<&Path> =
+        Vec::with_capacity(extra_roots.len() + MAX_ANCESTOR_SEARCH_DEPTH + 1);
+    if let Some(dir) = base_dir {
         candidate_roots.push(dir);
-        cur = dir.parent();
+    }
+    for extra in extra_roots {
+        if !candidate_roots.contains(&extra.as_path()) {
+            candidate_roots.push(extra.as_path());
+        }
+    }
+    if let Some(dir) = base_dir {
+        let mut cur = dir.parent();
+        for _ in 0..MAX_ANCESTOR_SEARCH_DEPTH {
+            let Some(parent) = cur else { break };
+            if !candidate_roots.contains(&parent) {
+                candidate_roots.push(parent);
+            }
+            cur = parent.parent();
+        }
     }
 
     for root in candidate_roots {
         let full = root.join(rel);
         if is_ktx2 {
+            if full.is_file() {
+                if !decode_pixels {
+                    return Some(full);
+                }
+                if let Ok(hdr) = ktx2::read_ktx2_header_file(&full)
+                    && hdr.is_directly_gpu_loadable()
+                {
+                    return Some(full);
+                }
+            }
             for ext in ["png", "jpg", "jpeg"] {
                 let alt = full.with_extension(ext);
                 if alt.is_file() {
@@ -771,6 +835,7 @@ fn discover_sibling_textures(
             name,
             width: decoded.width,
             height: decoded.height,
+            format: decoded.format,
             rgba8: decoded.rgba8,
             usages: vec![usage],
             source_path: Some(p),
@@ -806,7 +871,7 @@ fn find_sibling_map(dirs: &[PathBuf], stems: &[String], suffixes: &[&str]) -> Op
     for dir in dirs {
         for stem in stems {
             for suffix in suffixes {
-                for ext in ["png", "jpg", "jpeg"] {
+                for ext in ["png", "jpg", "jpeg", "ktx2"] {
                     let candidate = dir.join(format!("{stem}{suffix}.{ext}"));
                     if candidate.is_file() {
                         return Some(candidate);
@@ -846,6 +911,19 @@ fn refresh_texture_metrics(asset: &mut LoadedAsset) {
 }
 
 fn decode_image_file(path: &Path) -> Result<DecodedImage, LoadError> {
+    if ktx2::is_ktx2_path(path) {
+        let (hdr, format, data) =
+            ktx2::read_ktx2_mip0_file(path).map_err(|message| LoadError::Ktx2 {
+                path: path.to_path_buf(),
+                message,
+            })?;
+        return Ok(DecodedImage {
+            width: hdr.width,
+            height: hdr.height,
+            format,
+            rgba8: data,
+        });
+    }
     let img = image::open(path).map_err(|source| LoadError::Image {
         path: path.to_path_buf(),
         source,
@@ -855,11 +933,24 @@ fn decode_image_file(path: &Path) -> Result<DecodedImage, LoadError> {
     Ok(DecodedImage {
         width,
         height,
+        format: TexturePixelFormat::Rgba8,
         rgba8: rgba.into_raw(),
     })
 }
 
 fn read_image_dimensions_file(path: &Path) -> Result<DecodedImage, LoadError> {
+    if ktx2::is_ktx2_path(path) {
+        let hdr = ktx2::read_ktx2_header_file(path).map_err(|message| LoadError::Ktx2 {
+            path: path.to_path_buf(),
+            message,
+        })?;
+        return Ok(DecodedImage {
+            width: hdr.width,
+            height: hdr.height,
+            format: hdr.pixel_format().unwrap_or(TexturePixelFormat::Rgba8),
+            rgba8: Vec::new(),
+        });
+    }
     let reader = image::ImageReader::open(path)
         .map_err(|io| LoadError::Image {
             path: path.to_path_buf(),
@@ -879,29 +970,50 @@ fn read_image_dimensions_file(path: &Path) -> Result<DecodedImage, LoadError> {
     Ok(DecodedImage {
         width,
         height,
+        format: TexturePixelFormat::Rgba8,
         rgba8: Vec::new(),
     })
 }
 
-fn decode_image_bytes(bytes: &[u8]) -> Result<DecodedImage, image::ImageError> {
-    let img = image::load_from_memory(bytes)?;
+fn decode_image_bytes(bytes: &[u8]) -> Result<DecodedImage, String> {
+    if ktx2::has_ktx2_magic(bytes) {
+        let (hdr, format, data) = ktx2::read_ktx2_mip0_bytes(bytes)?;
+        return Ok(DecodedImage {
+            width: hdr.width,
+            height: hdr.height,
+            format,
+            rgba8: data,
+        });
+    }
+    let img = image::load_from_memory(bytes).map_err(|e| e.to_string())?;
     let rgba = img.into_rgba8();
     let (width, height) = rgba.dimensions();
     Ok(DecodedImage {
         width,
         height,
+        format: TexturePixelFormat::Rgba8,
         rgba8: rgba.into_raw(),
     })
 }
 
-fn read_image_dimensions_bytes(bytes: &[u8]) -> Result<DecodedImage, image::ImageError> {
+fn read_image_dimensions_bytes(bytes: &[u8]) -> Result<DecodedImage, String> {
+    if ktx2::has_ktx2_magic(bytes) {
+        let hdr = ktx2::parse_ktx2_header(bytes)?;
+        return Ok(DecodedImage {
+            width: hdr.width,
+            height: hdr.height,
+            format: hdr.pixel_format().unwrap_or(TexturePixelFormat::Rgba8),
+            rgba8: Vec::new(),
+        });
+    }
     let reader = image::ImageReader::new(Cursor::new(bytes))
         .with_guessed_format()
-        .map_err(image::ImageError::IoError)?;
-    let (width, height) = reader.into_dimensions()?;
+        .map_err(|e| e.to_string())?;
+    let (width, height) = reader.into_dimensions().map_err(|e| e.to_string())?;
     Ok(DecodedImage {
         width,
         height,
+        format: TexturePixelFormat::Rgba8,
         rgba8: Vec::new(),
     })
 }
