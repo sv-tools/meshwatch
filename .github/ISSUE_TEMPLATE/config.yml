@@ -1,0 +1,8 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Commercial Licensing Inquiries
+    url: https://vilgelm.com
+    about: Contact Sergey Vilgelm for commercial licenses (organizations with >=10 people or >=$10K annual revenue).
+  - name: Contributor License Agreement & Guidelines
+    url: https://github.com/sv-tools/meshwatch/blob/main/CONTRIBUTING.md
+    about: Read before opening a pull request.
