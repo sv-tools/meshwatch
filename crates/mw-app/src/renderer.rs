@@ -435,12 +435,8 @@ impl Renderer {
             bind_group_layouts: &[Some(&line_bgl)],
             immediate_size: 0,
         });
-        let line_pipeline = create_line_pipeline(
-            &device,
-            &line_pipeline_layout,
-            &line_shader,
-            config.format,
-        );
+        let line_pipeline =
+            create_line_pipeline(&device, &line_pipeline_layout, &line_shader, config.format);
 
         let grid_verts = build_grid_vertices();
         let grid_vertex_count = grid_verts.len() as u32;
@@ -506,12 +502,26 @@ impl Renderer {
         let srgb_views: Vec<wgpu::TextureView> = asset
             .textures
             .iter()
-            .map(|t| upload_texture(&self.device, &self.queue, t, wgpu::TextureFormat::Rgba8UnormSrgb))
+            .map(|t| {
+                upload_texture(
+                    &self.device,
+                    &self.queue,
+                    t,
+                    wgpu::TextureFormat::Rgba8UnormSrgb,
+                )
+            })
             .collect();
         let linear_views: Vec<wgpu::TextureView> = asset
             .textures
             .iter()
-            .map(|t| upload_texture(&self.device, &self.queue, t, wgpu::TextureFormat::Rgba8Unorm))
+            .map(|t| {
+                upload_texture(
+                    &self.device,
+                    &self.queue,
+                    t,
+                    wgpu::TextureFormat::Rgba8Unorm,
+                )
+            })
             .collect();
 
         let mut material_bind_groups = Vec::with_capacity(asset.materials.len() + 1);
@@ -712,7 +722,13 @@ impl Renderer {
                         let lower = n.to_ascii_lowercase();
                         lower.contains("orm") || lower.contains("arm") || lower.contains("rma")
                     });
-                    name_is_orm || t.rgba8.as_chunks::<4>().0.iter().take(64).any(|px| px[0] > 0)
+                    name_is_orm
+                        || t.rgba8
+                            .as_chunks::<4>()
+                            .0
+                            .iter()
+                            .take(64)
+                            .any(|px| px[0] > 0)
                 })
             })
         });
@@ -816,7 +832,13 @@ impl Renderer {
                 label: Some("frame-encoder"),
             });
 
-        self.encode_scene_pass(&mut encoder, &view, &self.depth_view, active_tab_id, settings);
+        self.encode_scene_pass(
+            &mut encoder,
+            &view,
+            &self.depth_view,
+            active_tab_id,
+            settings,
+        );
 
         // 2. egui HUD Pass
         let screen_descriptor = ScreenDescriptor {
@@ -883,7 +905,13 @@ impl Renderer {
                 label: Some("screenshot-encoder"),
             });
 
-        self.encode_scene_pass(&mut encoder, &color_view, &depth_view, active_tab_id, settings);
+        self.encode_scene_pass(
+            &mut encoder,
+            &color_view,
+            &depth_view,
+            active_tab_id,
+            settings,
+        );
 
         let mut textures_to_free = Vec::new();
         if let Some((egui_ctx, mut egui_output, pixels_per_point)) = egui_frame {
@@ -1505,12 +1533,14 @@ mod tests {
     #[test]
     fn shaders_compile_and_pipelines_validate_on_gpu() {
         let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
-        let Ok(adapter) = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
-            power_preference: wgpu::PowerPreference::HighPerformance,
-            compatible_surface: None,
-            force_fallback_adapter: false,
-            apply_limit_buckets: false,
-        })) else {
+        let Ok(adapter) =
+            pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+                power_preference: wgpu::PowerPreference::HighPerformance,
+                compatible_surface: None,
+                force_fallback_adapter: false,
+                apply_limit_buckets: false,
+            }))
+        else {
             return;
         };
         let (device, _queue) =

@@ -229,7 +229,10 @@ fn check_texture_resolution(asset: &LoadedAsset, preset: &ValidationPreset) -> C
 }
 
 fn check_pbr_maps(asset: &LoadedAsset, preset: &ValidationPreset) -> CheckResult {
-    let has_base_color = asset.materials.iter().any(|m| m.base_color_texture.is_some());
+    let has_base_color = asset
+        .materials
+        .iter()
+        .any(|m| m.base_color_texture.is_some());
     let has_normal = asset.materials.iter().any(|m| m.normal_texture.is_some());
     let has_mr = asset
         .materials

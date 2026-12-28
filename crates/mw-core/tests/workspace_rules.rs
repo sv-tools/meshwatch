@@ -49,7 +49,10 @@ fn all_workspace_crates_inherit_dependencies_from_workspace() {
         .and_then(Value::as_array)
         .expect("root Cargo.toml must define [workspace].members");
 
-    assert!(!members.is_empty(), "workspace must have at least one member");
+    assert!(
+        !members.is_empty(),
+        "workspace must have at least one member"
+    );
 
     for member in members {
         let member_rel = member.as_str().expect("workspace member must be string");

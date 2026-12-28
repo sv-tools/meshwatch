@@ -323,7 +323,11 @@ fn run_inspect(path: PathBuf, json: bool) -> ExitCode {
 
     println!("\nTextures ({}):", asset.textures.len());
     for tex in &asset.textures {
-        let origin = if tex.is_external { "external" } else { "embedded" };
+        let origin = if tex.is_external {
+            "external"
+        } else {
+            "embedded"
+        };
         println!(
             "  - #{} {} ({}x{}, {}) {:?}",
             tex.index,
@@ -335,7 +339,10 @@ fn run_inspect(path: PathBuf, json: bool) -> ExitCode {
         );
     }
     if !asset.missing_textures.is_empty() {
-        println!("\nMissing External Textures ({}):", asset.missing_textures.len());
+        println!(
+            "\nMissing External Textures ({}):",
+            asset.missing_textures.len()
+        );
         for uri in &asset.missing_textures {
             println!("  - {uri}");
         }
@@ -427,7 +434,8 @@ fn run_mcp_stdio_bridge(host: &str, port: u16) -> ExitCode {
                 if ensure_app_running(port).is_ok() {
                     resp = post_jsonrpc(host, port, trimmed.as_bytes());
                 }
-            } else if let Some(local) = handle_offline_handshake(method, id.clone(), parsed.as_ref())
+            } else if let Some(local) =
+                handle_offline_handshake(method, id.clone(), parsed.as_ref())
             {
                 let _ = writeln!(stdout, "{local}");
                 let _ = stdout.flush();
@@ -679,7 +687,9 @@ fn post_jsonrpc(host: &str, port: u16, body: &[u8]) -> Result<Option<Vec<u8>>, S
          Connection: close\r\n\r\n",
         body.len()
     );
-    stream.write_all(req.as_bytes()).map_err(|e| e.to_string())?;
+    stream
+        .write_all(req.as_bytes())
+        .map_err(|e| e.to_string())?;
     stream.write_all(body).map_err(|e| e.to_string())?;
     stream.flush().map_err(|e| e.to_string())?;
 

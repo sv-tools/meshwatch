@@ -76,20 +76,14 @@ pub enum McpCommand {
 #[derive(Debug)]
 pub enum McpToolOutput {
     Json(Value),
-    Screenshot {
-        png_bytes: Vec<u8>,
-        summary: Value,
-    },
+    Screenshot { png_bytes: Vec<u8>, summary: Value },
 }
 
 /// Starts a lightweight local Streamable HTTP MCP server on `127.0.0.1:<port>`.
 pub fn spawn_mcp_server(port: u16, proxy: EventLoopProxy<AppEvent>) -> Result<u16, String> {
     let listener = TcpListener::bind(("127.0.0.1", port))
         .map_err(|e| format!("failed to bind MCP server on 127.0.0.1:{port}: {e}"))?;
-    let bound_port = listener
-        .local_addr()
-        .map(|a| a.port())
-        .unwrap_or(port);
+    let bound_port = listener.local_addr().map(|a| a.port()).unwrap_or(port);
 
     thread::Builder::new()
         .name("meshwatch-mcp".to_string())
@@ -224,7 +218,8 @@ fn handle_jsonrpc(req: &Value, proxy: &EventLoopProxy<AppEvent>) -> Option<Value
     let id = req.get("id").cloned();
 
     // JSON-RPC notifications have no "id" and expect no response payload.
-    if id.is_none() || method == "notifications/initialized" || method == "notifications/cancelled" {
+    if id.is_none() || method == "notifications/initialized" || method == "notifications/cancelled"
+    {
         return None;
     }
     let id = id.unwrap();
@@ -370,10 +365,7 @@ fn parse_tool_call(name: &str, args: &Value) -> Result<McpCommand, String> {
                 .get("index")
                 .and_then(Value::as_u64)
                 .map(|v| v as usize),
-            name: args
-                .get("name")
-                .and_then(Value::as_str)
-                .map(str::to_string),
+            name: args.get("name").and_then(Value::as_str).map(str::to_string),
         }),
         "close_tab" => Ok(McpCommand::CloseTab {
             tab_id: args.get("tab_id").and_then(Value::as_u64),

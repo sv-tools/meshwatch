@@ -136,7 +136,8 @@ pub fn show_native_about_panel() {
     }
 
     let copyright_key = NSString::from_str("Copyright");
-    let copyright_val = NSString::from_str(&format!("© {} · {}", about::AUTHOR_NAME, about::LICENSE));
+    let copyright_val =
+        NSString::from_str(&format!("© {} · {}", about::AUTHOR_NAME, about::LICENSE));
     keys.push(&*copyright_key);
     vals.push(Retained::into_super(Retained::into_super(copyright_val)));
 
@@ -157,23 +158,22 @@ fn build_credits_attributed_string() -> Retained<NSAttributedString> {
     );
 
     let ns_body = NSString::from_str(&body);
-    let attr_str = NSMutableAttributedString::initWithString(
-        NSMutableAttributedString::alloc(),
-        &ns_body,
-    );
+    let attr_str =
+        NSMutableAttributedString::initWithString(NSMutableAttributedString::alloc(), &ns_body);
 
     let full_range = NSRange::new(0, ns_body.length());
     let para = NSMutableParagraphStyle::new();
     para.setAlignment(NSTextAlignment::Center);
     unsafe {
-        attr_str.addAttribute_value_range(
-            NSParagraphStyleAttributeName,
-            &para,
-            full_range,
-        );
+        attr_str.addAttribute_value_range(NSParagraphStyleAttributeName, &para, full_range);
     }
 
-    add_link(&attr_str, &body, "github.com/sv-tools/meshwatch", about::REPO_URL);
+    add_link(
+        &attr_str,
+        &body,
+        "github.com/sv-tools/meshwatch",
+        about::REPO_URL,
+    );
     add_link(&attr_str, &body, "vilgelm.com", about::WEBSITE_URL);
 
     Retained::into_super(attr_str)

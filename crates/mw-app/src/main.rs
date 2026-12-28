@@ -143,10 +143,7 @@ impl App {
                 let report = validate_asset(&loaded, &self.preset);
 
                 // Reuse existing tab if the same file path is already open
-                if let Some(existing) = self
-                    .tabs
-                    .iter_mut()
-                    .find(|t| t.canonical_path == canonical)
+                if let Some(existing) = self.tabs.iter_mut().find(|t| t.canonical_path == canonical)
                 {
                     let tab_id = existing.id;
                     if frame_camera {
@@ -402,10 +399,9 @@ impl App {
                 let target_id = if let Some(id) = tab_id {
                     id
                 } else if let Some(idx) = index {
-                    self.tabs
-                        .get(idx)
-                        .map(|t| t.id)
-                        .ok_or_else(|| format!("tab index {idx} out of range ({} open)", self.tabs.len()))?
+                    self.tabs.get(idx).map(|t| t.id).ok_or_else(|| {
+                        format!("tab index {idx} out of range ({} open)", self.tabs.len())
+                    })?
                 } else if let Some(query) = name {
                     let q = query.to_ascii_lowercase();
                     self.tabs
@@ -430,11 +426,9 @@ impl App {
                 } else if let Some(id) = tab_id {
                     self.close_tab_by_id(id)?;
                 } else if let Some(idx) = index {
-                    let id = self
-                        .tabs
-                        .get(idx)
-                        .map(|t| t.id)
-                        .ok_or_else(|| format!("tab index {idx} out of range ({} open)", self.tabs.len()))?;
+                    let id = self.tabs.get(idx).map(|t| t.id).ok_or_else(|| {
+                        format!("tab index {idx} out of range ({} open)", self.tabs.len())
+                    })?;
                     self.close_tab_by_id(id)?;
                 } else if let Some(active_id) = self.active_tab_id {
                     self.close_tab_by_id(active_id)?;
@@ -622,14 +616,8 @@ impl App {
         };
 
         let egui_frame = egui_output.map(|out| (&self.egui_ctx, out, shot_ppp));
-        let png_bytes = renderer.capture_png(
-            active_id,
-            out_w,
-            out_h,
-            &camera,
-            settings_copy,
-            egui_frame,
-        )?;
+        let png_bytes =
+            renderer.capture_png(active_id, out_w, out_h, &camera, settings_copy, egui_frame)?;
 
         if let Some(path) = &save_path {
             if let Some(parent) = path.parent()
@@ -714,6 +702,12 @@ impl App {
                 let _ = self.select_tab_by_id(tab_id);
                 needs_extra_redraw = true;
             }
+            if actions.reload_active
+                && let Some(path) = self.active_tab().and_then(|t| t.asset.path.clone())
+            {
+                let _ = self.load_path(&path, false);
+                needs_extra_redraw = true;
+            }
             if actions.reset_camera {
                 let bounds = self.active_tab().map(|t| t.asset.metrics.bounds);
                 let cam = self.active_camera_mut();
@@ -726,15 +720,6 @@ impl App {
             if actions.revalidate {
                 self.revalidate_all_tabs();
                 needs_extra_redraw = true;
-            }
-            if actions.open_about {
-                #[cfg(target_os = "macos")]
-                macos::show_native_about_panel();
-                #[cfg(not(target_os = "macos"))]
-                {
-                    self.hud.show_about = !self.hud.show_about;
-                    needs_extra_redraw = true;
-                }
             }
         }
 
@@ -919,16 +904,23 @@ impl ApplicationHandler<AppEvent> for App {
                         }
                         return;
                     }
+                    if cmd_or_ctrl && code == KeyCode::KeyR {
+                        if let Some(path) = self.active_tab().and_then(|t| t.asset.path.clone()) {
+                            let _ = self.load_path(&path, false);
+                        }
+                        return;
+                    }
 
                     match code {
-                        KeyCode::Escape if self.hud.show_about => {
-                            self.hud.show_about = false;
+                        KeyCode::Digit1 => {
+                            self.active_settings_mut().render_mode = RenderMode::PbrLit
                         }
-                        KeyCode::Digit1 => self.active_settings_mut().render_mode = RenderMode::PbrLit,
                         KeyCode::Digit2 => {
                             self.active_settings_mut().render_mode = RenderMode::BaseColor
                         }
-                        KeyCode::Digit3 => self.active_settings_mut().render_mode = RenderMode::Normal,
+                        KeyCode::Digit3 => {
+                            self.active_settings_mut().render_mode = RenderMode::Normal
+                        }
                         KeyCode::Digit4 => {
                             self.active_settings_mut().render_mode = RenderMode::Metallic
                         }
@@ -940,7 +932,9 @@ impl ApplicationHandler<AppEvent> for App {
                         }
                         KeyCode::Digit7 => self.active_settings_mut().render_mode = RenderMode::Ao,
                         KeyCode::Digit8 => self.active_settings_mut().render_mode = RenderMode::Uvs,
-                        KeyCode::Digit9 => self.active_settings_mut().render_mode = RenderMode::Clay,
+                        KeyCode::Digit9 => {
+                            self.active_settings_mut().render_mode = RenderMode::Clay
+                        }
                         KeyCode::Digit0 => {
                             self.active_settings_mut().render_mode = RenderMode::Backfaces
                         }
@@ -955,6 +949,9 @@ impl ApplicationHandler<AppEvent> for App {
                         KeyCode::KeyO => {
                             let s = self.active_settings_mut();
                             s.show_open_edges = !s.show_open_edges;
+                        }
+                        KeyCode::KeyI => {
+                            self.hud.show_inspector = !self.hud.show_inspector;
                         }
                         KeyCode::BracketLeft => self.cycle_tab(-1),
                         KeyCode::BracketRight => self.cycle_tab(1),
@@ -1033,18 +1030,19 @@ fn main() {
         .build()
         .expect("failed to create event loop");
 
-    let active_port = args.mcp_port.and_then(|port| {
-        match spawn_mcp_server(port, event_loop.create_proxy()) {
-            Ok(bound) => {
-                eprintln!("meshwatch MCP server listening at http://127.0.0.1:{bound}/mcp");
-                Some(bound)
-            }
-            Err(err) => {
-                eprintln!("warning: {err}");
-                None
-            }
-        }
-    });
+    let active_port =
+        args.mcp_port.and_then(
+            |port| match spawn_mcp_server(port, event_loop.create_proxy()) {
+                Ok(bound) => {
+                    eprintln!("meshwatch MCP server listening at http://127.0.0.1:{bound}/mcp");
+                    Some(bound)
+                }
+                Err(err) => {
+                    eprintln!("warning: {err}");
+                    None
+                }
+            },
+        );
 
     let mut app = App::new(args.initial_paths, active_port);
     event_loop.run_app(&mut app).expect("event loop error");
