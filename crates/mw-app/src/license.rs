@@ -76,15 +76,28 @@ impl LicenseState {
 }
 
 fn default_storage_path() -> Option<PathBuf> {
-    let home = std::env::var_os("HOME")?;
-    let mut path = PathBuf::from(home);
+    #[cfg(target_os = "windows")]
+    let mut path = std::env::var_os("APPDATA").map(PathBuf::from).or_else(|| {
+        std::env::var_os("USERPROFILE").map(|p| {
+            let mut pb = PathBuf::from(p);
+            pb.push(".config");
+            pb
+        })
+    })?;
+    #[cfg(not(target_os = "windows"))]
+    let mut path = PathBuf::from(std::env::var_os("HOME")?);
+
     #[cfg(target_os = "macos")]
     {
         path.push("Library");
         path.push("Application Support");
         path.push("meshwatch");
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(target_os = "windows")]
+    {
+        path.push("meshwatch");
+    }
+    #[cfg(all(not(target_os = "macos"), not(target_os = "windows")))]
     {
         path.push(".config");
         path.push("meshwatch");

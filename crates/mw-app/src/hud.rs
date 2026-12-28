@@ -42,6 +42,8 @@ pub struct PresetSourceInfo<'a> {
 }
 
 pub struct HudActions {
+    #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+    pub open_file: bool,
     pub reset_camera: bool,
     pub reload_active: bool,
     pub updated_preset: Option<ValidationPreset>,
@@ -103,6 +105,7 @@ pub fn draw_hud(
     anim_playback: Option<&mut AnimationPlayback>,
 ) -> HudActions {
     let mut actions = HudActions {
+        open_file: false,
         reset_camera: false,
         reload_active: false,
         updated_preset: None,
@@ -131,6 +134,18 @@ pub fn draw_hud(
         )
         .show(ui, |ui| {
             ui.horizontal_wrapped(|ui| {
+                #[cfg(target_os = "windows")]
+                {
+                    if ui
+                        .button("Open…")
+                        .on_hover_text("Open .glb/.gltf model or PBR texture")
+                        .clicked()
+                    {
+                        actions.open_file = true;
+                    }
+                    ui.separator();
+                }
+
                 if asset.is_none() {
                     ui.label(
                         RichText::new("Drop a .glb file")

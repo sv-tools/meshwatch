@@ -544,6 +544,7 @@ fn compute_relative_posix_path(canon_dir: &Path, asset_path: &Path) -> String {
 }
 
 fn normalize_posix(raw: &str) -> Cow<'_, str> {
+    let raw = raw.strip_prefix(r"\\?\").unwrap_or(raw);
     let trimmed = raw
         .strip_prefix("./")
         .unwrap_or(raw)

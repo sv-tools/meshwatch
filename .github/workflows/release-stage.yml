@@ -69,6 +69,10 @@ jobs:
             runner: macos-latest
             packages: "--package mw-app --package mw-cli"
             bins: "meshwatch meshwatch-cli"
+          - target: x86_64-pc-windows-msvc
+            runner: windows-latest
+            packages: "--package mw-app --package mw-cli"
+            bins: "meshwatch.exe meshwatch-cli.exe"
           - target: x86_64-unknown-linux-gnu
             runner: ubuntu-latest
             packages: "--package mw-cli"
@@ -89,7 +93,7 @@ jobs:
       - name: Build release binaries
         run: cargo build --release ${{ matrix.packages }} --target ${{ matrix.target }} --locked
 
-      - name: Pack tarball & SHA256
+      - name: Pack release archive & SHA256
         id: pack
         shell: bash
         env:
@@ -98,22 +102,44 @@ jobs:
           BINS: ${{ matrix.bins }}
         run: |
           set -euo pipefail
-          archive="meshwatch-${VERSION}-${TARGET}.tar.gz"
-          # Pack binaries at archive root so Homebrew's `bin.install` finds them directly.
-          # shellcheck disable=SC2086
-          tar -C "target/${TARGET}/release" -czf "$archive" $BINS
-          shasum -a 256 "$archive" > "${archive}.sha256"
-          echo "archive=${archive}" >> "$GITHUB_OUTPUT"
+          if [[ "$TARGET" == *-windows-* ]]; then
+            archive="meshwatch-${VERSION}-${TARGET}.zip"
+            python - "$archive" "target/${TARGET}/release" $BINS <<'PY'
+          import hashlib, os, sys, zipfile
 
-          if [[ "$TARGET" == "aarch64-apple-darwin" ]]; then
-            app_zip="meshwatch-${VERSION}-${TARGET}.app.zip"
-            bash scripts/package-macos-app.sh \
-              --bin-dir "target/${TARGET}/release" \
-              --out-dir "target/${TARGET}/release" \
-              --version "$VERSION" \
-              --zip "$app_zip"
-            shasum -a 256 "$app_zip" > "${app_zip}.sha256"
-            echo "app_zip=${app_zip}" >> "$GITHUB_OUTPUT"
+          archive, bin_dir, *bins = sys.argv[1:]
+          with zipfile.ZipFile(archive, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=9) as zf:
+              for name in bins:
+                  zf.write(os.path.join(bin_dir, name), arcname=name)
+              for doc in ("README.md", "LICENSE.md"):
+                  if os.path.isfile(doc):
+                      zf.write(doc, arcname=doc)
+          h = hashlib.sha256()
+          with open(archive, "rb") as f:
+              for chunk in iter(lambda: f.read(1024 * 1024), b""):
+                  h.update(chunk)
+          with open(f"{archive}.sha256", "w", encoding="utf-8") as f:
+              f.write(f"{h.hexdigest()}  {archive}\n")
+          PY
+            echo "archive=${archive}" >> "$GITHUB_OUTPUT"
+          else
+            archive="meshwatch-${VERSION}-${TARGET}.tar.gz"
+            # Pack binaries at archive root so Homebrew's `bin.install` finds them directly.
+            # shellcheck disable=SC2086
+            tar -C "target/${TARGET}/release" -czf "$archive" $BINS
+            shasum -a 256 "$archive" > "${archive}.sha256"
+            echo "archive=${archive}" >> "$GITHUB_OUTPUT"
+
+            if [[ "$TARGET" == "aarch64-apple-darwin" ]]; then
+              app_zip="meshwatch-${VERSION}-${TARGET}.app.zip"
+              bash scripts/package-macos-app.sh \
+                --bin-dir "target/${TARGET}/release" \
+                --out-dir "target/${TARGET}/release" \
+                --version "$VERSION" \
+                --zip "$app_zip"
+              shasum -a 256 "$app_zip" > "${app_zip}.sha256"
+              echo "app_zip=${app_zip}" >> "$GITHUB_OUTPUT"
+            fi
           fi
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -147,16 +173,16 @@ jobs:
         with:
           cosign-release: "v3.0.6"
 
-      - name: Sign release tarballs with cosign (keyless)
+      - name: Sign release archives with cosign (keyless)
         env:
           COSIGN_YES: "true"
           V: ${{ needs.VerifyTag.outputs.version }}
         run: |
           set -euo pipefail
           shopt -s nullglob
-          archives=(artifacts/meshwatch-${V}-*.tar.gz)
+          archives=(artifacts/meshwatch-${V}-*.tar.gz artifacts/meshwatch-${V}-*-windows-*.zip)
           if [[ ${#archives[@]} -eq 0 ]]; then
-            echo "::error::No release tarballs found to sign"
+            echo "::error::No release archives found to sign"
             exit 1
           fi
           for archive in "${archives[@]}"; do
@@ -165,11 +191,12 @@ jobs:
               "$archive"
           done
 
-      - name: Attest SLSA build provenance for release tarballs
+      - name: Attest SLSA build provenance for release archives
         uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
         with:
           subject-path: |
             artifacts/meshwatch-${{ needs.VerifyTag.outputs.version }}-*.tar.gz
+            artifacts/meshwatch-${{ needs.VerifyTag.outputs.version }}-*-windows-*.zip
 
       - name: Create draft GitHub Release
         uses: softprops/action-gh-release@88b783939ccdbabad21b9a37510aed7fad5f2e60 # v3.0.5
@@ -180,5 +207,8 @@ jobs:
             artifacts/meshwatch-${{ needs.VerifyTag.outputs.version }}-*.tar.gz
             artifacts/meshwatch-${{ needs.VerifyTag.outputs.version }}-*.tar.gz.sha256
             artifacts/meshwatch-${{ needs.VerifyTag.outputs.version }}-*.tar.gz.bundle
+            artifacts/meshwatch-${{ needs.VerifyTag.outputs.version }}-*-windows-*.zip
+            artifacts/meshwatch-${{ needs.VerifyTag.outputs.version }}-*-windows-*.zip.sha256
+            artifacts/meshwatch-${{ needs.VerifyTag.outputs.version }}-*-windows-*.zip.bundle
             artifacts/meshwatch-${{ needs.VerifyTag.outputs.version }}-*.app.zip
             artifacts/meshwatch-${{ needs.VerifyTag.outputs.version }}-*.app.zip.sha256

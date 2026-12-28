@@ -2251,7 +2251,12 @@ fn run_mcp_stdio_bridge(host: &str, port: u16, headless: bool, stop_on_exit: boo
 
 fn ensure_app_running(port: u16, headless: bool) -> Result<std::process::Child, String> {
     let exe = std::env::current_exe().map_err(|e| e.to_string())?;
-    let app_bin = exe.with_file_name("meshwatch");
+    let app_name = if cfg!(windows) {
+        "meshwatch.exe"
+    } else {
+        "meshwatch"
+    };
+    let app_bin = exe.with_file_name(app_name);
     if !app_bin.exists() {
         return Err(format!("sibling binary not found at {}", app_bin.display()));
     }

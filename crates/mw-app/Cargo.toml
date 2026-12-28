@@ -3,7 +3,7 @@ name = "mw-app"
 version.workspace = true
 edition.workspace = true
 license-file.workspace = true
-description = "Native macOS wgpu .glb asset inspector"
+description = "Native Rust/wgpu .glb/.gltf 3D asset inspector"
 
 [[bin]]
 name = "meshwatch"
@@ -27,3 +27,6 @@ png.workspace = true
 objc2.workspace = true
 objc2-foundation.workspace = true
 objc2-app-kit.workspace = true
+
+[target.'cfg(target_os = "windows")'.dependencies]
+rfd.workspace = true

@@ -378,6 +378,30 @@ pub struct Renderer {
 }
 
 impl Renderer {
+    fn request_adapter_with_fallback(
+        instance: &wgpu::Instance,
+        compatible_surface: Option<&wgpu::Surface<'_>>,
+    ) -> Result<wgpu::Adapter, String> {
+        if let Ok(adapter) =
+            pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+                power_preference: wgpu::PowerPreference::HighPerformance,
+                compatible_surface,
+                force_fallback_adapter: false,
+                apply_limit_buckets: false,
+            }))
+        {
+            return Ok(adapter);
+        }
+        // Fall back to a software adapter (e.g. Microsoft WARP DX12 on Windows VMs / CI runners).
+        pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+            power_preference: wgpu::PowerPreference::LowPower,
+            compatible_surface,
+            force_fallback_adapter: true,
+            apply_limit_buckets: false,
+        }))
+        .map_err(|e| format!("failed to acquire GPU adapter (including software fallback): {e}"))
+    }
+
     pub fn new(window: Arc<Window>) -> Result<Self, String> {
         let size = window.inner_size();
         let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
@@ -385,13 +409,7 @@ impl Renderer {
             .create_surface(window)
             .map_err(|e| format!("failed to create wgpu surface: {e}"))?;
 
-        let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
-            power_preference: wgpu::PowerPreference::HighPerformance,
-            compatible_surface: Some(&surface),
-            force_fallback_adapter: false,
-            apply_limit_buckets: false,
-        }))
-        .map_err(|e| format!("failed to acquire GPU adapter: {e}"))?;
+        let adapter = Self::request_adapter_with_fallback(&instance, Some(&surface))?;
 
         let caps = surface.get_capabilities(&adapter);
         let format = caps
@@ -418,13 +436,7 @@ impl Renderer {
     /// Creates a windowless offscreen GPU renderer for `--headless` MCP & batch contact sheets.
     pub fn new_headless() -> Result<Self, String> {
         let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
-        let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
-            power_preference: wgpu::PowerPreference::HighPerformance,
-            compatible_surface: None,
-            force_fallback_adapter: false,
-            apply_limit_buckets: false,
-        }))
-        .map_err(|e| format!("failed to acquire headless GPU adapter: {e}"))?;
+        let adapter = Self::request_adapter_with_fallback(&instance, None)?;
 
         let config = wgpu::SurfaceConfiguration {
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
@@ -2343,14 +2355,7 @@ mod tests {
     #[test]
     fn shaders_compile_and_pipelines_validate_on_gpu() {
         let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
-        let Ok(adapter) =
-            pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
-                power_preference: wgpu::PowerPreference::HighPerformance,
-                compatible_surface: None,
-                force_fallback_adapter: false,
-                apply_limit_buckets: false,
-            }))
-        else {
+        let Ok(adapter) = Renderer::request_adapter_with_fallback(&instance, None) else {
             return;
         };
         let (device, _queue) =

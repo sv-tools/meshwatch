@@ -64,3 +64,73 @@ jobs:
 
       - name: Run tests (mw-core, mw-cli & mw-web)
         run: cargo test -p mw-core -p mw-cli -p mw-web --locked
+
+  windows:
+    name: Windows (Workspace)
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Setup Rust toolchain
+        uses: actions-rust-lang/setup-rust-toolchain@3f76200202540b8520e0c156f4476e06c333d410 # v2.0.2
+        with:
+          toolchain: stable
+          components: clippy
+
+      - name: Run Clippy
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+
+      - name: Run workspace tests
+        run: cargo test --workspace --locked
+
+      - name: Build release binaries
+        run: cargo build --release --workspace --locked
+
+      - name: Smoke-test headless DX12/WARP MCP contact sheet
+        shell: bash
+        run: |
+          python - <<'PY'
+          import json, os, socket, subprocess, tempfile, time
+
+          with tempfile.TemporaryDirectory() as td:
+              asset_path = os.path.abspath("assets/cube_valid.glb")
+              shot_path = os.path.join(td, "sheet.png")
+              port = 17844
+              req = {
+                  "jsonrpc": "2.0",
+                  "id": 1,
+                  "method": "tools/call",
+                  "params": {
+                      "name": "inspect_contact_sheet",
+                      "arguments": {
+                          "path": asset_path,
+                          "render_modes": ["pbr_lit", "normal"],
+                          "width": 320,
+                          "height": 240,
+                          "save_path": shot_path,
+                      },
+                  },
+              }
+              proc = subprocess.run(
+                  [os.path.join("target", "release", "meshwatch-cli.exe"), "mcp", "--headless", "--port", str(port)],
+                  input=json.dumps(req) + "\n",
+                  text=True,
+                  capture_output=True,
+                  timeout=60,
+              )
+              assert proc.returncode == 0, f"rc={proc.returncode} stderr={proc.stderr}"
+              resp = json.loads(proc.stdout.strip().splitlines()[-1])
+              assert "result" in resp and not resp["result"]["isError"], resp
+              summary = json.loads(resp["result"]["content"][1]["text"])
+              assert summary["status"] == "pass", summary
+              assert os.path.exists(shot_path) and os.path.getsize(shot_path) > 1000
+              time.sleep(0.3)
+              s = socket.socket()
+              try:
+                  connected = s.connect_ex(("127.0.0.1", port)) == 0
+              finally:
+                  s.close()
+              assert not connected, "headless meshwatch.exe still listening after bridge exited"
+              print("WINDOWS_WARP_MCP_OK", summary["status"], os.path.getsize(shot_path), "bytes")
+          PY

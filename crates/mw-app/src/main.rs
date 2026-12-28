@@ -31,9 +31,11 @@ use glam::Vec3;
 use mw_core::{
     AnimationScratch, LoadOptions, LoadedAsset, ProjectConfig, ResolvedPreset, RuleSeverity,
     TextureUsage, ValidationPreset, ValidationReport, attach_external_texture, build_fix_plan,
-    diff_paths, export_glb, export_obj, export_ply, export_stl, infer_texture_usage_from_path,
-    load_asset_with_options, resolve_preset_for_asset, validate_asset,
+    diff_paths, infer_texture_usage_from_path, load_asset_with_options, resolve_preset_for_asset,
+    validate_asset,
 };
+#[cfg(target_os = "macos")]
+use mw_core::{export_glb, export_obj, export_ply, export_stl};
 use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -617,6 +619,7 @@ impl App {
         macos::update_recent_files_menu(self.recent.entries());
     }
 
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
     fn open_paths(&mut self, paths: &[PathBuf]) {
         for path in paths {
             if is_image_path(path) {
@@ -1931,10 +1934,46 @@ impl App {
                 self.apply_animation_frame(aid);
                 needs_extra_redraw = true;
             }
+            #[cfg(target_os = "windows")]
+            if actions.open_file
+                && let Some(paths) = rfd::FileDialog::new()
+                    .set_title("Open 3D Asset or Texture")
+                    .add_filter(
+                        "3D Assets & Textures",
+                        &["glb", "gltf", "png", "jpg", "jpeg", "ktx2"],
+                    )
+                    .pick_files()
+            {
+                self.open_paths(&paths);
+                needs_extra_redraw = true;
+            }
             if actions.export_report_card {
                 #[cfg(target_os = "macos")]
                 macos::show_export_report_card_dialog();
-                #[cfg(not(target_os = "macos"))]
+                #[cfg(target_os = "windows")]
+                if let Some(tab) = self.active_tab() {
+                    let stem = Path::new(&tab.asset.name)
+                        .file_stem()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or("asset");
+                    let default_dir = tab
+                        .asset
+                        .path
+                        .as_deref()
+                        .and_then(Path::parent)
+                        .unwrap_or_else(|| Path::new("."));
+                    if let Some(out_path) = rfd::FileDialog::new()
+                        .set_title("Export Validation Report Card")
+                        .set_directory(default_dir)
+                        .set_file_name(format!("{stem}_card.png"))
+                        .add_filter("PNG Image", &["png"])
+                        .save_file()
+                        && let Err(err) = self.export_report_card_png(&out_path)
+                    {
+                        self.hud.last_error = Some(format!("Report card export failed: {err}"));
+                    }
+                }
+                #[cfg(all(not(target_os = "macos"), not(target_os = "windows")))]
                 if let Some(tab) = self.active_tab() {
                     let stem = Path::new(&tab.asset.name)
                         .file_stem()
@@ -2046,9 +2085,14 @@ impl ApplicationHandler<AppEvent> for App {
             return;
         }
 
-        let attrs = Window::default_attributes()
+        #[allow(unused_mut)]
+        let mut attrs = Window::default_attributes()
             .with_title("meshwatch — .glb Asset Inspector")
             .with_inner_size(LogicalSize::new(1280.0, 800.0));
+        #[cfg(not(target_os = "macos"))]
+        if let Some(icon) = load_embedded_window_icon() {
+            attrs = attrs.with_window_icon(Some(icon));
+        }
 
         let window = Arc::new(
             event_loop
@@ -2337,6 +2381,26 @@ struct LaunchArgs {
     prefer_ktx2: bool,
     headless: bool,
     mcp_port: Option<u16>,
+}
+
+#[cfg(not(target_os = "macos"))]
+fn load_embedded_window_icon() -> Option<winit::window::Icon> {
+    let bytes: &[u8] = include_bytes!("../assets/app_icon_256.png");
+    let mut decoder = png::Decoder::new(std::io::Cursor::new(bytes));
+    decoder.set_transformations(png::Transformations::EXPAND | png::Transformations::STRIP_16);
+    let mut reader = decoder.read_info().ok()?;
+    let mut buf = vec![0u8; reader.output_buffer_size()?];
+    let info = reader.next_frame(&mut buf).ok()?;
+    let raw = &buf[..info.buffer_size()];
+    let rgba = match info.color_type {
+        png::ColorType::Rgba => raw.to_vec(),
+        png::ColorType::Rgb => raw
+            .chunks_exact(3)
+            .flat_map(|c| [c[0], c[1], c[2], 255])
+            .collect(),
+        _ => return None,
+    };
+    winit::window::Icon::from_rgba(rgba, info.width, info.height).ok()
 }
 
 fn capitalize_label(s: &str) -> String {

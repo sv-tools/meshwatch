@@ -30,6 +30,7 @@ impl RecentFiles {
         rf
     }
 
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     pub fn entries(&self) -> &[PathBuf] {
         &self.entries
     }
@@ -42,6 +43,7 @@ impl RecentFiles {
         self.save();
     }
 
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     pub fn clear(&mut self) {
         self.entries.clear();
         self.save();
@@ -75,6 +77,7 @@ impl RecentFiles {
 
 /// Formats display labels for the `Open Recent` menu, disambiguating duplicate filenames
 /// by appending their parent directory name.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub fn format_recent_labels(paths: &[PathBuf]) -> Vec<String> {
     let file_names: Vec<String> = paths
         .iter()
@@ -110,15 +113,28 @@ pub fn format_recent_labels(paths: &[PathBuf]) -> Vec<String> {
 }
 
 fn default_storage_path() -> Option<PathBuf> {
-    let home = std::env::var_os("HOME")?;
-    let mut path = PathBuf::from(home);
+    #[cfg(target_os = "windows")]
+    let mut path = std::env::var_os("APPDATA").map(PathBuf::from).or_else(|| {
+        std::env::var_os("USERPROFILE").map(|p| {
+            let mut pb = PathBuf::from(p);
+            pb.push(".config");
+            pb
+        })
+    })?;
+    #[cfg(not(target_os = "windows"))]
+    let mut path = PathBuf::from(std::env::var_os("HOME")?);
+
     #[cfg(target_os = "macos")]
     {
         path.push("Library");
         path.push("Application Support");
         path.push("meshwatch");
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(target_os = "windows")]
+    {
+        path.push("meshwatch");
+    }
+    #[cfg(all(not(target_os = "macos"), not(target_os = "windows")))]
     {
         path.push(".config");
         path.push("meshwatch");
