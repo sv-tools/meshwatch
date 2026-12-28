@@ -62,7 +62,12 @@ pub fn infer_texture_usage_from_path(path: &Path) -> TextureUsage {
         .unwrap_or("")
         .to_ascii_lowercase();
 
-    if has_any_suffix(&stem, &["_normal", "-normal", "_norm", "-norm", "_nrm", "-nrm", "_nor"]) {
+    if has_any_suffix(
+        &stem,
+        &[
+            "_normal", "-normal", "_norm", "-norm", "_nrm", "-nrm", "_nor",
+        ],
+    ) {
         TextureUsage::Normal
     } else if has_any_suffix(
         &stem,
@@ -219,7 +224,10 @@ fn build_loaded_asset(
 
     let mut primitives = Vec::new();
 
-    if let Some(scene) = document.default_scene().or_else(|| document.scenes().next()) {
+    if let Some(scene) = document
+        .default_scene()
+        .or_else(|| document.scenes().next())
+    {
         for node in scene.nodes() {
             visit_node(&node, Mat4::IDENTITY, &buffers, &mut primitives);
         }
@@ -320,7 +328,10 @@ fn load_document_images(
                         Some(resolved) => match decode_image_file(&resolved) {
                             Ok(d) => Some((d, Some(resolved), true)),
                             Err(_) => {
-                                missing.push(format!("{uri} (failed to decode {})", resolved.display()));
+                                missing.push(format!(
+                                    "{uri} (failed to decode {})",
+                                    resolved.display()
+                                ));
                                 None
                             }
                         },
@@ -443,7 +454,15 @@ fn discover_sibling_textures(
         find_sibling_map(
             &search_dirs,
             &stems,
-            &["_albedo", "_basecolor", "_base_color", "_diffuse", "_color", "_col", "_bc"],
+            &[
+                "_albedo",
+                "_basecolor",
+                "_base_color",
+                "_diffuse",
+                "_color",
+                "_col",
+                "_bc",
+            ],
         )
     } else {
         None
@@ -457,7 +476,14 @@ fn discover_sibling_textures(
         find_sibling_map(
             &search_dirs,
             &stems,
-            &["_orm", "_arm", "_rma", "_mr", "_metallic_roughness", "_metallicroughness"],
+            &[
+                "_orm",
+                "_arm",
+                "_rma",
+                "_mr",
+                "_metallic_roughness",
+                "_metallicroughness",
+            ],
         )
     } else {
         None
@@ -595,10 +621,9 @@ fn has_any_suffix(s: &str, suffixes: &[&str]) -> bool {
 }
 
 fn refresh_texture_metrics(asset: &mut LoadedAsset) {
-    let (max_w, max_h) = asset
-        .textures
-        .iter()
-        .fold((0u32, 0u32), |acc, t| (acc.0.max(t.width), acc.1.max(t.height)));
+    let (max_w, max_h) = asset.textures.iter().fold((0u32, 0u32), |acc, t| {
+        (acc.0.max(t.width), acc.1.max(t.height))
+    });
     asset.metrics.texture_count = asset.textures.len();
     asset.metrics.max_texture_width = max_w;
     asset.metrics.max_texture_height = max_h;
@@ -806,10 +831,7 @@ fn extract_mesh(
             .map(|i| Vertex {
                 position: raw_positions[i].to_array(),
                 normal: normals.get(i).copied().unwrap_or(Vec3::Y).to_array(),
-                tangent: tangents
-                    .get(i)
-                    .copied()
-                    .unwrap_or([1.0, 0.0, 0.0, 1.0]),
+                tangent: tangents.get(i).copied().unwrap_or([1.0, 0.0, 0.0, 1.0]),
                 uv: uvs.get(i).copied().unwrap_or(Vec2::ZERO).to_array(),
             })
             .collect();

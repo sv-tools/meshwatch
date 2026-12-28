@@ -58,11 +58,16 @@ impl OrbitCamera {
     }
 
     pub fn view_matrix(&self) -> Mat4 {
-        Mat4::look_at_rh(self.eye_position(), self.target, Vec3::Y)
+        glam::camera::rh::view::look_at_mat4(self.eye_position(), self.target, Vec3::Y)
     }
 
     pub fn proj_matrix(&self, aspect: f32) -> Mat4 {
-        Mat4::perspective_rh(self.fov_y, aspect.max(0.01), self.near, self.far)
+        glam::camera::rh::proj::directx::perspective(
+            self.fov_y,
+            aspect.max(0.01),
+            self.near,
+            self.far,
+        )
     }
 
     pub fn view_proj(&self, aspect: f32) -> Mat4 {
