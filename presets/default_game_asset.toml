@@ -1,0 +1,29 @@
+# Default validation profile for game-ready .glb assets (Rust / wgpu)
+name = "Default Game Asset"
+description = "Meters scale, Y-up, +Z front, <= 12k tris, watertight manifold, single material, <= 2K PBR maps."
+
+[orientation]
+expected_up = "Y"
+expected_front = "+Z"
+units = "meters"
+min_dimension_meters = 0.01
+max_dimension_meters = 100.0
+
+[geometry]
+warn_triangles = 10000
+max_triangles = 12000
+
+[topology]
+require_watertight = true
+weld_epsilon_meters = 0.0001
+
+[materials]
+max_materials = 1
+fail_on_excess = false
+
+[textures]
+max_resolution = 2048
+require_base_color = true
+require_normal = true
+require_metallic_roughness = true
+fail_on_missing_maps = false
