@@ -1,7 +1,9 @@
 use crate::camera::OrbitCamera;
 use bytemuck::{Pod, Zeroable};
 use egui_wgpu::ScreenDescriptor;
-use mw_core::{BoundingBox, FxBuildHasher, LoadedAsset, MaterialInfo, TextureData, Vertex};
+use mw_core::{
+    AnimationScratch, BoundingBox, FxBuildHasher, LoadedAsset, MaterialInfo, TextureData, Vertex,
+};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use wgpu::util::DeviceExt;
@@ -293,18 +295,45 @@ struct LineUniform {
     _pad: [f32; 3],
 }
 
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct SkinUniform {
+    node_matrix: [[f32; 4]; 4],
+    mode: u32,
+    joint_offset: u32,
+    joint_count: u32,
+    _pad: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct GpuSkinWeight {
+    joints: [u32; 4],
+    weights: [f32; 4],
+}
+
+struct GpuPrimitiveSkin {
+    bind_group: wgpu::BindGroup,
+    uniform_buffer: wgpu::Buffer,
+    node_index: usize,
+    mode: u32,
+    joint_offset: u32,
+    joint_count: u32,
+}
+
 struct GpuPrimitive {
     vertex_buffer: wgpu::Buffer,
-    vertex_count: usize,
     index_buffer: wgpu::Buffer,
     index_count: u32,
     material_slot: usize,
     double_sided: bool,
+    skin: Option<GpuPrimitiveSkin>,
 }
 
 struct GpuScene {
     primitives: Vec<GpuPrimitive>,
     material_bind_groups: Vec<wgpu::BindGroup>,
+    joint_matrices_buffer: Option<(wgpu::Buffer, usize)>,
     wireframe_buffer: Option<(wgpu::Buffer, u32)>,
     open_edges_buffer: Option<(wgpu::Buffer, u32)>,
     non_manifold_edges_buffer: Option<(wgpu::Buffer, u32)>,
@@ -327,6 +356,10 @@ pub struct Renderer {
     overlay_bind_group: wgpu::BindGroup,
 
     material_bind_group_layout: wgpu::BindGroupLayout,
+    skin_bind_group_layout: wgpu::BindGroupLayout,
+    dummy_joint_buffer: wgpu::Buffer,
+    dummy_skin_weights_buffer: wgpu::Buffer,
+    static_skin_bind_group: wgpu::BindGroup,
     sampler: wgpu::Sampler,
     fallback_white: wgpu::TextureView,
     fallback_normal: wgpu::TextureView,
@@ -526,13 +559,63 @@ impl Renderer {
             wgpu::TextureFormat::Rgba8Unorm,
         );
 
+        let skin_bind_group_layout = create_skin_bind_group_layout(&device);
+        let identity_mat = glam::Mat4::IDENTITY.to_cols_array_2d();
+        let dummy_joint_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("dummy-joint-matrices"),
+            contents: bytemuck::bytes_of(&identity_mat),
+            usage: wgpu::BufferUsages::STORAGE,
+        });
+        let dummy_skin_weights_buffer =
+            device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("dummy-skin-weights"),
+                contents: bytemuck::bytes_of(&GpuSkinWeight {
+                    joints: [0; 4],
+                    weights: [0.0; 4],
+                }),
+                usage: wgpu::BufferUsages::STORAGE,
+            });
+        let static_skin_uniform = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("static-skin-uniform"),
+            contents: bytemuck::bytes_of(&SkinUniform {
+                node_matrix: identity_mat,
+                mode: 0,
+                joint_offset: 0,
+                joint_count: 0,
+                _pad: 0,
+            }),
+            usage: wgpu::BufferUsages::UNIFORM,
+        });
+        let static_skin_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("static-skin-bg"),
+            layout: &skin_bind_group_layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: static_skin_uniform.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: dummy_joint_buffer.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: dummy_skin_weights_buffer.as_entire_binding(),
+                },
+            ],
+        });
+
         let pbr_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("pbr-shader"),
             source: wgpu::ShaderSource::Wgsl(include_str!("shader.wgsl").into()),
         });
         let mesh_pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("mesh-pipeline-layout"),
-            bind_group_layouts: &[Some(&camera_bgl), Some(&material_bind_group_layout)],
+            bind_group_layouts: &[
+                Some(&camera_bgl),
+                Some(&material_bind_group_layout),
+                Some(&skin_bind_group_layout),
+            ],
             immediate_size: 0,
         });
 
@@ -595,6 +678,10 @@ impl Renderer {
             overlay_uniform_buffer,
             overlay_bind_group,
             material_bind_group_layout,
+            skin_bind_group_layout,
+            dummy_joint_buffer,
+            dummy_skin_weights_buffer,
+            static_skin_bind_group,
             sampler,
             fallback_white,
             fallback_normal,
@@ -660,6 +747,25 @@ impl Renderer {
             .max()
             .unwrap_or(0);
 
+        // For animated assets, pre-evaluate t=0 pose and allocate one shared GPU joint palette buffer.
+        let mut init_pose = AnimationScratch::default();
+        let joint_matrices_buffer = asset.animation.as_ref().and_then(|anim| {
+            anim.evaluate_pose_into(0, 0.0, &mut init_pose);
+            let total_joints = anim.total_skin_joints();
+            if total_joints == 0 {
+                return None;
+            }
+            let init_mats = init_pose.gpu_joint_matrices();
+            let buf = self
+                .device
+                .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                    label: Some("skin-joint-matrices"),
+                    contents: bytemuck::cast_slice(init_mats),
+                    usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+                });
+            Some((buf, init_mats.len()))
+        });
+
         let mut primitives = Vec::with_capacity(asset.primitives.len());
         let mut wire_verts = Vec::with_capacity(total_tris.saturating_mul(3));
         let mut seen_edges: HashSet<u64, FxBuildHasher> = HashSet::with_capacity_and_hasher(
@@ -668,14 +774,26 @@ impl Renderer {
         );
         let wire_color = [0.22, 0.85, 0.96, 0.72];
 
-        for prim in &asset.primitives {
+        for (prim_idx, prim) in asset.primitives.iter().enumerate() {
+            let binding = asset
+                .animation
+                .as_ref()
+                .and_then(|anim| anim.bindings.get(prim_idx))
+                .and_then(Option::as_ref);
+
+            // Animated primitives upload bind/local-pose vertices once and deform on the GPU.
+            let gpu_verts: &[Vertex] = match binding {
+                Some(b) => &b.local_vertices,
+                None => &prim.vertices,
+            };
+
             // `mw_core::Vertex` is `#[repr(C)]` + `Pod` — zero-copy GPU upload directly.
             let vertex_buffer = self
                 .device
                 .create_buffer_init(&wgpu::util::BufferInitDescriptor {
                     label: Some("mesh-vb"),
-                    contents: bytemuck::cast_slice(&prim.vertices),
-                    usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+                    contents: bytemuck::cast_slice(gpu_verts),
+                    usage: wgpu::BufferUsages::VERTEX,
                 });
             let index_buffer = self
                 .device
@@ -684,6 +802,102 @@ impl Renderer {
                     contents: bytemuck::cast_slice(&prim.indices),
                     usage: wgpu::BufferUsages::INDEX,
                 });
+
+            let skin = if let (Some(anim), Some(b)) = (asset.animation.as_ref(), binding) {
+                let node_matrix = init_pose
+                    .worlds()
+                    .get(b.node_index)
+                    .copied()
+                    .unwrap_or(glam::Mat4::IDENTITY)
+                    .to_cols_array_2d();
+
+                let skinned = b.skin_index.and_then(|s_idx| {
+                    let skin_data = anim.skins.get(s_idx)?;
+                    if skin_data.joints.is_empty()
+                        || b.joints.len() != b.local_vertices.len()
+                        || b.weights.len() != b.local_vertices.len()
+                    {
+                        return None;
+                    }
+                    Some((anim.skin_joint_offset(s_idx), skin_data.joints.len() as u32))
+                });
+
+                let (mode, joint_offset, joint_count, weights_buf) =
+                    if let Some((offset, count)) = skinned {
+                        let gpu_weights: Vec<GpuSkinWeight> = b
+                            .joints
+                            .iter()
+                            .zip(b.weights.iter())
+                            .map(|(&j, &w)| GpuSkinWeight {
+                                joints: [j[0] as u32, j[1] as u32, j[2] as u32, j[3] as u32],
+                                weights: w,
+                            })
+                            .collect();
+                        let buf =
+                            self.device
+                                .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                                    label: Some("skin-weights"),
+                                    contents: bytemuck::cast_slice(&gpu_weights),
+                                    usage: wgpu::BufferUsages::STORAGE,
+                                });
+                        (2u32, offset, count, Some(buf))
+                    } else {
+                        (1u32, 0u32, 0u32, None)
+                    };
+
+                let uniform_buffer =
+                    self.device
+                        .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                            label: Some("skin-uniform"),
+                            contents: bytemuck::bytes_of(&SkinUniform {
+                                node_matrix,
+                                mode,
+                                joint_offset,
+                                joint_count,
+                                _pad: 0,
+                            }),
+                            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                        });
+
+                let joint_res = joint_matrices_buffer
+                    .as_ref()
+                    .map(|(buf, _)| buf.as_entire_binding())
+                    .unwrap_or_else(|| self.dummy_joint_buffer.as_entire_binding());
+                let weights_res = weights_buf
+                    .as_ref()
+                    .map(|buf| buf.as_entire_binding())
+                    .unwrap_or_else(|| self.dummy_skin_weights_buffer.as_entire_binding());
+
+                let bind_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some("skin-bg"),
+                    layout: &self.skin_bind_group_layout,
+                    entries: &[
+                        wgpu::BindGroupEntry {
+                            binding: 0,
+                            resource: uniform_buffer.as_entire_binding(),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 1,
+                            resource: joint_res,
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 2,
+                            resource: weights_res,
+                        },
+                    ],
+                });
+
+                Some(GpuPrimitiveSkin {
+                    bind_group,
+                    uniform_buffer,
+                    node_index: b.node_index,
+                    mode,
+                    joint_offset,
+                    joint_count,
+                })
+            } else {
+                None
+            };
 
             let material_slot = prim.material_index.unwrap_or(default_slot);
             let double_sided = prim
@@ -694,11 +908,11 @@ impl Renderer {
 
             primitives.push(GpuPrimitive {
                 vertex_buffer,
-                vertex_count: prim.vertices.len(),
                 index_buffer,
                 index_count: prim.indices.len() as u32,
                 material_slot,
                 double_sided,
+                skin,
             });
 
             // Deduplicate triangle wireframe edges with packed u64 keys + FxHash
@@ -822,6 +1036,7 @@ impl Renderer {
             GpuScene {
                 primitives,
                 material_bind_groups,
+                joint_matrices_buffer,
                 wireframe_buffer,
                 open_edges_buffer,
                 non_manifold_edges_buffer,
@@ -830,17 +1045,44 @@ impl Renderer {
         );
     }
 
-    /// Streams updated animated vertices into an existing tab's GPU vertex buffers with zero allocation.
-    pub fn update_animated_geometry(&mut self, tab_id: u64, animated_vertices: &[Vec<Vertex>]) {
+    /// Uploads only the evaluated skeleton joint palette and per-primitive node matrices (~1-2 KB)
+    /// for GPU vertex skinning, eliminating per-frame CPU vertex deformation and VB streaming.
+    pub fn update_animation_pose(
+        &mut self,
+        tab_id: u64,
+        worlds: &[glam::Mat4],
+        joint_matrices: &[[[f32; 4]; 4]],
+    ) {
         let Some(scene) = self.scenes.get(&tab_id) else {
             return;
         };
-        for (prim, verts) in scene.primitives.iter().zip(animated_vertices.iter()) {
-            if verts.len() != prim.vertex_count {
-                continue;
+        if let Some((buf, cap)) = &scene.joint_matrices_buffer {
+            let count = joint_matrices.len().min(*cap);
+            if count > 0 {
+                self.queue
+                    .write_buffer(buf, 0, bytemuck::cast_slice(&joint_matrices[..count]));
             }
-            self.queue
-                .write_buffer(&prim.vertex_buffer, 0, bytemuck::cast_slice(verts));
+        }
+        for prim in &scene.primitives {
+            let Some(skin) = &prim.skin else {
+                continue;
+            };
+            let node_matrix = worlds
+                .get(skin.node_index)
+                .copied()
+                .unwrap_or(glam::Mat4::IDENTITY)
+                .to_cols_array_2d();
+            self.queue.write_buffer(
+                &skin.uniform_buffer,
+                0,
+                bytemuck::bytes_of(&SkinUniform {
+                    node_matrix,
+                    mode: skin.mode,
+                    joint_offset: skin.joint_offset,
+                    joint_count: skin.joint_count,
+                    _pad: 0,
+                }),
+            );
         }
     }
 
@@ -1332,6 +1574,7 @@ impl Renderer {
             let force_double_sided = settings.render_mode == RenderMode::Backfaces;
             let mut bound_double_sided: Option<bool> = None;
             let mut camera_bound = false;
+            let mut static_skin_bound = false;
             for prim in &scene.primitives {
                 let want_ds = prim.double_sided || force_double_sided;
                 if bound_double_sided != Some(want_ds) {
@@ -1348,6 +1591,13 @@ impl Renderer {
                     camera_bound = true;
                 }
                 pass.set_bind_group(1, &scene.material_bind_groups[prim.material_slot], &[]);
+                if let Some(skin) = &prim.skin {
+                    pass.set_bind_group(2, &skin.bind_group, &[]);
+                    static_skin_bound = false;
+                } else if !static_skin_bound {
+                    pass.set_bind_group(2, &self.static_skin_bind_group, &[]);
+                    static_skin_bound = true;
+                }
                 pass.set_vertex_buffer(0, prim.vertex_buffer.slice(..));
                 pass.set_index_buffer(prim.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
                 pass.draw_indexed(0..prim.index_count, 0, 0..1);
@@ -1443,6 +1693,44 @@ fn texture_layout_entry(binding: u32) -> wgpu::BindGroupLayoutEntry {
         },
         count: None,
     }
+}
+
+fn create_skin_bind_group_layout(device: &wgpu::Device) -> wgpu::BindGroupLayout {
+    device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+        label: Some("skin-bgl"),
+        entries: &[
+            wgpu::BindGroupLayoutEntry {
+                binding: 0,
+                visibility: wgpu::ShaderStages::VERTEX,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Uniform,
+                    has_dynamic_offset: false,
+                    min_binding_size: None,
+                },
+                count: None,
+            },
+            wgpu::BindGroupLayoutEntry {
+                binding: 1,
+                visibility: wgpu::ShaderStages::VERTEX,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Storage { read_only: true },
+                    has_dynamic_offset: false,
+                    min_binding_size: None,
+                },
+                count: None,
+            },
+            wgpu::BindGroupLayoutEntry {
+                binding: 2,
+                visibility: wgpu::ShaderStages::VERTEX,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Storage { read_only: true },
+                    has_dynamic_offset: false,
+                    min_binding_size: None,
+                },
+                count: None,
+            },
+        ],
+    })
 }
 
 fn create_depth_view(device: &wgpu::Device, width: u32, height: u32) -> wgpu::TextureView {
@@ -1968,13 +2256,14 @@ mod tests {
             }],
         });
 
+        let skin_bgl = create_skin_bind_group_layout(&device);
         let pbr_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("pbr-shader"),
             source: wgpu::ShaderSource::Wgsl(include_str!("shader.wgsl").into()),
         });
         let mesh_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("test-mesh-layout"),
-            bind_group_layouts: &[Some(&camera_bgl), Some(&material_bgl)],
+            bind_group_layouts: &[Some(&camera_bgl), Some(&material_bgl), Some(&skin_bgl)],
             immediate_size: 0,
         });
         let _mesh_pipeline = create_mesh_pipeline(

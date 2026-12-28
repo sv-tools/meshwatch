@@ -3,6 +3,7 @@ use mw_core::{
     CheckStatus, ProjectConfigCache, ResolvedPreset, ValidationPreset, export_asset, format_bytes,
     load_asset, load_asset_metadata, resolve_preset_for_asset, validate_asset,
 };
+use rayon::prelude::*;
 use std::io::{self, BufRead, BufReader, IsTerminal, Read, Write};
 use std::net::TcpStream;
 use std::path::{Path, PathBuf};
@@ -426,129 +427,140 @@ fn run_check_batch(
     strict: bool,
     json: bool,
 ) -> ExitCode {
-    let mut rows = Vec::with_capacity(files.len());
-    let mut passed = 0usize;
-    let mut warned = 0usize;
-    let mut failed = 0usize;
     let mut saw_project_config = false;
     let mut config_cache = ProjectConfigCache::default();
 
-    for file in files {
-        let display_name = file
-            .file_name()
-            .and_then(|s| s.to_str())
-            .map(str::to_string)
-            .unwrap_or_else(|| file.display().to_string());
+    // Resolve presets sequentially first so ProjectConfigCache reuses directory lookups lock-free.
+    let jobs: Vec<(&PathBuf, String, Result<ResolvedPreset, String>)> = files
+        .iter()
+        .map(|file| {
+            let display_name = file
+                .file_name()
+                .and_then(|s| s.to_str())
+                .map(str::to_string)
+                .unwrap_or_else(|| file.display().to_string());
 
-        let resolved = match explicit_preset {
-            Some(p) => {
-                let mut preset = p.clone();
-                overrides.apply(&mut preset);
-                Ok(ResolvedPreset {
-                    preset,
-                    source_path: None,
-                    matched_overrides: Vec::new(),
-                })
-            }
-            None => config_cache
-                .resolve_for_asset(file)
-                .map(|mut r| {
-                    overrides.apply(&mut r.preset);
-                    r
-                })
-                .map_err(|err| {
-                    format!(
-                        "failed to load .meshwatch.toml for {}: {err}",
-                        file.display()
-                    )
-                }),
-        };
-        let resolved = match resolved {
-            Ok(r) => {
-                if r.source_path.is_some() {
-                    saw_project_config = true;
+            let resolved = match explicit_preset {
+                Some(p) => {
+                    let mut preset = p.clone();
+                    overrides.apply(&mut preset);
+                    Ok(ResolvedPreset {
+                        preset,
+                        source_path: None,
+                        matched_overrides: Vec::new(),
+                    })
                 }
-                r
+                None => config_cache
+                    .resolve_for_asset(file)
+                    .map(|mut r| {
+                        overrides.apply(&mut r.preset);
+                        r
+                    })
+                    .map_err(|err| {
+                        format!(
+                            "failed to load .meshwatch.toml for {}: {err}",
+                            file.display()
+                        )
+                    }),
+            };
+            if let Ok(r) = &resolved
+                && r.source_path.is_some()
+            {
+                saw_project_config = true;
             }
-            Err(err) => {
-                failed += 1;
-                let json_entry = serde_json::json!({
-                    "asset": display_name,
-                    "path": file,
-                    "status": CheckStatus::Fail,
-                    "error": err,
-                });
-                rows.push(BatchRow {
-                    path: file.clone(),
-                    display_name,
-                    status: CheckStatus::Fail,
-                    tris: None,
-                    open_edges: None,
-                    max_tex: None,
-                    summary: err,
-                    json_entry,
-                });
-                continue;
-            }
-        };
+            (file, display_name, resolved)
+        })
+        .collect();
 
-        match load_asset_metadata(file) {
-            Ok(asset) => {
-                let report = validate_asset(&asset, &resolved.preset);
-                match report.overall {
-                    CheckStatus::Pass => passed += 1,
-                    CheckStatus::Warn => warned += 1,
-                    CheckStatus::Fail => failed += 1,
+    // Parse & validate all assets in parallel while preserving deterministic input order.
+    let rows: Vec<BatchRow> = jobs
+        .into_par_iter()
+        .map(|(file, display_name, resolved)| {
+            let resolved = match resolved {
+                Ok(r) => r,
+                Err(err) => {
+                    let json_entry = serde_json::json!({
+                        "asset": display_name,
+                        "path": file,
+                        "status": CheckStatus::Fail,
+                        "error": err,
+                    });
+                    return BatchRow {
+                        path: file.clone(),
+                        display_name,
+                        status: CheckStatus::Fail,
+                        tris: None,
+                        open_edges: None,
+                        max_tex: None,
+                        summary: err,
+                        json_entry,
+                    };
                 }
-                let summary = summarize_batch_report(&report);
-                let mut json_entry = serde_json::json!({
-                    "asset": asset.name,
-                    "path": file,
-                    "preset": report.preset_name,
-                    "status": report.overall,
-                    "metrics": asset.metrics,
-                    "report": report,
-                });
-                if let Some(src) = &resolved.source_path {
-                    json_entry["preset_source"] = serde_json::json!(src);
+            };
+
+            match load_asset_metadata(file) {
+                Ok(asset) => {
+                    let report = validate_asset(&asset, &resolved.preset);
+                    let summary = summarize_batch_report(&report);
+                    let mut json_entry = serde_json::json!({
+                        "asset": asset.name,
+                        "path": file,
+                        "preset": report.preset_name,
+                        "status": report.overall,
+                        "metrics": asset.metrics,
+                        "report": report,
+                    });
+                    if let Some(src) = &resolved.source_path {
+                        json_entry["preset_source"] = serde_json::json!(src);
+                    }
+                    if let Some(ov) = resolved.matched_override() {
+                        json_entry["matched_override"] = serde_json::json!(ov);
+                    }
+                    BatchRow {
+                        path: file.clone(),
+                        display_name,
+                        status: report.overall,
+                        tris: Some(asset.metrics.triangle_count),
+                        open_edges: Some(asset.metrics.topology.open_edge_count),
+                        max_tex: Some((
+                            asset.metrics.max_texture_width,
+                            asset.metrics.max_texture_height,
+                        )),
+                        summary,
+                        json_entry,
+                    }
                 }
-                if let Some(ov) = resolved.matched_override() {
-                    json_entry["matched_override"] = serde_json::json!(ov);
+                Err(err) => {
+                    let msg = format!("load error: {err}");
+                    let json_entry = serde_json::json!({
+                        "asset": display_name,
+                        "path": file,
+                        "status": CheckStatus::Fail,
+                        "error": err.to_string(),
+                    });
+                    BatchRow {
+                        path: file.clone(),
+                        display_name,
+                        status: CheckStatus::Fail,
+                        tris: None,
+                        open_edges: None,
+                        max_tex: None,
+                        summary: msg,
+                        json_entry,
+                    }
                 }
-                rows.push(BatchRow {
-                    path: file.clone(),
-                    display_name,
-                    status: report.overall,
-                    tris: Some(asset.metrics.triangle_count),
-                    open_edges: Some(asset.metrics.topology.open_edge_count),
-                    max_tex: Some((
-                        asset.metrics.max_texture_width,
-                        asset.metrics.max_texture_height,
-                    )),
-                    summary,
-                    json_entry,
-                });
             }
-            Err(err) => {
-                failed += 1;
-                let msg = format!("load error: {err}");
-                let json_entry = serde_json::json!({
-                    "asset": display_name,
-                    "path": file,
-                    "status": CheckStatus::Fail,
-                    "error": err.to_string(),
-                });
-                rows.push(BatchRow {
-                    path: file.clone(),
-                    display_name,
-                    status: CheckStatus::Fail,
-                    tris: None,
-                    open_edges: None,
-                    max_tex: None,
-                    summary: msg,
-                    json_entry,
-                });
-            }
+        })
+        .collect();
+
+    let mut passed = 0usize;
+    let mut warned = 0usize;
+    let mut failed = 0usize;
+    for row in &rows {
+        match row.status {
+            CheckStatus::Pass => passed += 1,
+            CheckStatus::Warn => warned += 1,
+            CheckStatus::Fail => failed += 1,
         }
     }
 

@@ -14,7 +14,10 @@ use crate::hud::{AnimationPlayback, HudState, PresetSourceInfo, TabInfo, draw_hu
 use crate::license::LicenseState;
 #[cfg(target_os = "macos")]
 use crate::mcp::MenuExportKind;
-use crate::mcp::{AppEvent, DEFAULT_MCP_PORT, McpCommand, McpToolOutput, spawn_mcp_server};
+use crate::mcp::{
+    AppEvent, BackgroundLoadResult, DEFAULT_MCP_PORT, LoadedBackgroundAsset, McpCommand,
+    McpToolOutput, spawn_mcp_server,
+};
 use crate::recent::RecentFiles;
 use crate::renderer::{
     BackgroundPreset, LightingPreset, RenderMode, Renderer, SceneLayout, ViewSettings,
@@ -30,6 +33,7 @@ use mw_core::{
     infer_texture_usage_from_path, load_asset, resolve_preset_for_asset, validate_asset,
 };
 use serde_json::{Value, json};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Instant;
@@ -76,6 +80,10 @@ struct App {
     license: LicenseState,
     watcher: HotReloader,
 
+    next_load_id: u64,
+    pending_loads: Vec<(u64, String)>,
+    latest_load_by_path: HashMap<PathBuf, u64>,
+
     left_pressed: bool,
     right_pressed: bool,
     middle_pressed: bool,
@@ -119,6 +127,9 @@ impl App {
             recent: RecentFiles::load_default(),
             license,
             watcher,
+            next_load_id: 1,
+            pending_loads: Vec::new(),
+            latest_load_by_path: HashMap::new(),
             left_pressed: false,
             right_pressed: false,
             middle_pressed: false,
@@ -221,68 +232,240 @@ impl App {
         }
     }
 
+    fn update_loading_indicator(&mut self) {
+        self.hud.loading_label = match self.pending_loads.as_slice() {
+            [] => None,
+            [(_, label)] => Some(format!("Loading {label}...")),
+            many => Some(format!("Loading {} assets...", many.len())),
+        };
+    }
+
+    fn spawn_background_load(
+        &mut self,
+        path: PathBuf,
+        frame_camera: bool,
+        hot_reload_tab_id: Option<u64>,
+    ) {
+        let request_id = self.next_load_id;
+        self.next_load_id += 1;
+
+        let canonical_path = std::fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
+        self.latest_load_by_path
+            .insert(canonical_path.clone(), request_id);
+
+        let label = path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .map(str::to_string)
+            .unwrap_or_else(|| path.display().to_string());
+        self.pending_loads.push((request_id, label));
+        self.update_loading_indicator();
+        self.request_redraw();
+
+        let proxy = self.event_proxy.clone();
+        let _ = std::thread::Builder::new()
+            .name("meshwatch-loader".to_string())
+            .spawn(move || {
+                let result = match load_asset(&path) {
+                    Ok(asset) => {
+                        let (resolved_preset, preset_error) =
+                            match resolve_preset_for_asset(&canonical_path) {
+                                Ok(resolved) => (resolved, None),
+                                Err(err) => (
+                                    ResolvedPreset {
+                                        preset: ValidationPreset::default(),
+                                        source_path: None,
+                                        matched_overrides: Vec::new(),
+                                    },
+                                    Some(format!(
+                                        "Failed to parse .meshwatch.toml (using default): {err}"
+                                    )),
+                                ),
+                            };
+                        let report = validate_asset(&asset, &resolved_preset.preset);
+                        Ok(LoadedBackgroundAsset {
+                            asset,
+                            resolved_preset,
+                            preset_error,
+                            report,
+                        })
+                    }
+                    Err(err) => Err(err.to_string()),
+                };
+
+                let _ = proxy.send_event(AppEvent::AssetLoaded(Box::new(BackgroundLoadResult {
+                    request_id,
+                    path,
+                    canonical_path,
+                    frame_camera,
+                    hot_reload_tab_id,
+                    result,
+                })));
+            });
+    }
+
+    fn handle_background_load_result(&mut self, msg: BackgroundLoadResult) {
+        self.pending_loads.retain(|(id, _)| *id != msg.request_id);
+        self.update_loading_indicator();
+
+        // Discard superseded load results when the same file was reloaded again in flight.
+        if self
+            .latest_load_by_path
+            .get(&msg.canonical_path)
+            .is_some_and(|&latest| latest != msg.request_id)
+        {
+            self.request_redraw();
+            return;
+        }
+
+        match msg.result {
+            Ok(payload) => {
+                self.hud.last_error = payload.preset_error;
+                if let Some(tab_id) = msg.hot_reload_tab_id {
+                    self.apply_hot_reload_payload(
+                        tab_id,
+                        payload.asset,
+                        payload.resolved_preset,
+                        payload.report,
+                    );
+                } else {
+                    self.apply_loaded_tab(
+                        msg.canonical_path,
+                        payload.asset,
+                        payload.resolved_preset,
+                        payload.report,
+                        msg.frame_camera,
+                    );
+                }
+            }
+            Err(err) => {
+                let prefix = if msg.hot_reload_tab_id.is_some() {
+                    "Hot reload failed for"
+                } else {
+                    "Failed to load"
+                };
+                self.hud.last_error = Some(format!("{prefix} {}: {err}", msg.path.display()));
+                self.request_redraw();
+            }
+        }
+    }
+
+    fn apply_loaded_tab(
+        &mut self,
+        canonical: PathBuf,
+        loaded: LoadedAsset,
+        resolved: ResolvedPreset,
+        report: ValidationReport,
+        frame_camera: bool,
+    ) -> u64 {
+        let matched_override = resolved.matched_override().map(str::to_string);
+
+        // Reuse existing tab if the same file path is already open
+        if let Some(existing) = self.tabs.iter_mut().find(|t| t.canonical_path == canonical) {
+            let tab_id = existing.id;
+            if frame_camera {
+                existing.camera.frame_bounds(loaded.metrics.bounds);
+            }
+            if let Some(renderer) = &mut self.renderer {
+                renderer.upload_asset(tab_id, &loaded);
+            }
+            if let Some(anim) = &loaded.animation {
+                if existing.anim_playback.clip_index >= anim.clips.len() {
+                    existing.anim_playback.clip_index = 0;
+                    existing.anim_playback.time = 0.0;
+                }
+            } else {
+                existing.anim_playback = AnimationPlayback::default();
+            }
+            existing.asset = loaded;
+            existing.preset = resolved.preset;
+            existing.preset_source = resolved.source_path;
+            existing.matched_override = matched_override;
+            existing.preset_customized = false;
+            existing.report = report;
+            self.active_tab_id = Some(tab_id);
+            self.apply_animation_frame(tab_id);
+            self.watch_tab(tab_id);
+            self.record_recent_file(&canonical);
+            self.update_window_title();
+            self.request_redraw();
+            return tab_id;
+        }
+
+        let tab_id = self.next_tab_id;
+        self.next_tab_id += 1;
+
+        let mut camera = OrbitCamera::default();
+        camera.frame_bounds(loaded.metrics.bounds);
+
+        if let Some(renderer) = &mut self.renderer {
+            renderer.upload_asset(tab_id, &loaded);
+        }
+
+        self.tabs.push(AssetTab {
+            id: tab_id,
+            canonical_path: canonical.clone(),
+            asset: loaded,
+            report,
+            preset: resolved.preset,
+            preset_source: resolved.source_path,
+            matched_override,
+            preset_customized: false,
+            camera,
+            settings: ViewSettings::default(),
+            anim_playback: AnimationPlayback::default(),
+            anim_scratch: AnimationScratch::default(),
+        });
+        self.active_tab_id = Some(tab_id);
+        self.watch_tab(tab_id);
+        self.record_recent_file(&canonical);
+        self.update_window_title();
+        self.request_redraw();
+        tab_id
+    }
+
+    fn apply_hot_reload_payload(
+        &mut self,
+        tab_id: u64,
+        loaded: LoadedAsset,
+        resolved: ResolvedPreset,
+        report: ValidationReport,
+    ) {
+        if !self.tabs.iter().any(|t| t.id == tab_id) {
+            return;
+        }
+        let matched_override = resolved.matched_override().map(str::to_string);
+        if let Some(renderer) = &mut self.renderer {
+            renderer.upload_asset(tab_id, &loaded);
+        }
+        if let Some(tab) = self.tabs.iter_mut().find(|t| t.id == tab_id) {
+            if let Some(anim) = &loaded.animation {
+                if tab.anim_playback.clip_index >= anim.clips.len() {
+                    tab.anim_playback.clip_index = 0;
+                    tab.anim_playback.time = 0.0;
+                }
+            } else {
+                tab.anim_playback = AnimationPlayback::default();
+            }
+            tab.asset = loaded;
+            tab.preset = resolved.preset;
+            tab.preset_source = resolved.source_path;
+            tab.matched_override = matched_override;
+            tab.preset_customized = false;
+            tab.report = report;
+        }
+        self.apply_animation_frame(tab_id);
+        self.watch_tab(tab_id);
+        self.request_redraw();
+    }
+
     fn load_path(&mut self, path: &Path, frame_camera: bool) -> Result<u64, String> {
         let canonical = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
         match load_asset(path) {
             Ok(loaded) => {
                 let resolved = self.resolve_tab_preset(&canonical);
-                let matched_override = resolved.matched_override().map(str::to_string);
                 let report = validate_asset(&loaded, &resolved.preset);
-
-                // Reuse existing tab if the same file path is already open
-                if let Some(existing) = self.tabs.iter_mut().find(|t| t.canonical_path == canonical)
-                {
-                    let tab_id = existing.id;
-                    if frame_camera {
-                        existing.camera.frame_bounds(loaded.metrics.bounds);
-                    }
-                    if let Some(renderer) = &mut self.renderer {
-                        renderer.upload_asset(tab_id, &loaded);
-                    }
-                    existing.asset = loaded;
-                    existing.preset = resolved.preset;
-                    existing.preset_source = resolved.source_path;
-                    existing.matched_override = matched_override;
-                    existing.preset_customized = false;
-                    existing.report = report;
-                    self.active_tab_id = Some(tab_id);
-                    self.watch_tab(tab_id);
-                    self.record_recent_file(&canonical);
-                    self.update_window_title();
-                    self.request_redraw();
-                    return Ok(tab_id);
-                }
-
-                let tab_id = self.next_tab_id;
-                self.next_tab_id += 1;
-
-                let mut camera = OrbitCamera::default();
-                camera.frame_bounds(loaded.metrics.bounds);
-
-                if let Some(renderer) = &mut self.renderer {
-                    renderer.upload_asset(tab_id, &loaded);
-                }
-
-                self.tabs.push(AssetTab {
-                    id: tab_id,
-                    canonical_path: canonical.clone(),
-                    asset: loaded,
-                    report,
-                    preset: resolved.preset,
-                    preset_source: resolved.source_path,
-                    matched_override,
-                    preset_customized: false,
-                    camera,
-                    settings: ViewSettings::default(),
-                    anim_playback: AnimationPlayback::default(),
-                    anim_scratch: AnimationScratch::default(),
-                });
-                self.active_tab_id = Some(tab_id);
-                self.watch_tab(tab_id);
-                self.record_recent_file(&canonical);
-                self.update_window_title();
-                self.request_redraw();
-                Ok(tab_id)
+                Ok(self.apply_loaded_tab(canonical, loaded, resolved, report, frame_camera))
             }
             Err(err) => {
                 let msg = format!("Failed to load {}: {err}", path.display());
@@ -338,44 +521,15 @@ impl App {
     }
 
     fn hot_reload_tab(&mut self, tab_id: u64) {
-        let Some((path, canonical)) = self.tabs.iter().find(|t| t.id == tab_id).map(|t| {
-            (
-                t.asset
-                    .path
-                    .clone()
-                    .unwrap_or_else(|| t.canonical_path.clone()),
-                t.canonical_path.clone(),
-            )
+        let Some(path) = self.tabs.iter().find(|t| t.id == tab_id).map(|t| {
+            t.asset
+                .path
+                .clone()
+                .unwrap_or_else(|| t.canonical_path.clone())
         }) else {
             return;
         };
-
-        let resolved = self.resolve_tab_preset(&canonical);
-        let matched_override = resolved.matched_override().map(str::to_string);
-
-        match load_asset(&path) {
-            Ok(loaded) => {
-                let report = validate_asset(&loaded, &resolved.preset);
-                if let Some(renderer) = &mut self.renderer {
-                    renderer.upload_asset(tab_id, &loaded);
-                }
-                if let Some(tab) = self.tabs.iter_mut().find(|t| t.id == tab_id) {
-                    tab.asset = loaded;
-                    tab.preset = resolved.preset;
-                    tab.preset_source = resolved.source_path;
-                    tab.matched_override = matched_override;
-                    tab.preset_customized = false;
-                    tab.report = report;
-                }
-                self.watch_tab(tab_id);
-                self.request_redraw();
-            }
-            Err(err) => {
-                self.hud.last_error =
-                    Some(format!("Hot reload failed for {}: {err}", path.display()));
-                self.request_redraw();
-            }
-        }
+        self.spawn_background_load(path, false, Some(tab_id));
     }
 
     fn record_recent_file(&mut self, path: &Path) {
@@ -389,7 +543,7 @@ impl App {
             if is_image_path(path) {
                 let _ = self.attach_texture_to_active_tab(path, None, None);
             } else {
-                let _ = self.load_path(path, true);
+                self.spawn_background_load(path.clone(), true, None);
             }
         }
     }
@@ -490,6 +644,7 @@ impl App {
                 if let Some(renderer) = &mut self.renderer {
                     renderer.upload_asset(active_id, &tab.asset);
                 }
+                self.apply_animation_frame(active_id);
                 self.watch_tab(active_id);
                 self.hud.last_error = None;
                 self.request_redraw();
@@ -1073,14 +1228,17 @@ impl App {
         let Some(anim) = tab.asset.animation.as_ref() else {
             return;
         };
-        anim.compute_animated_vertices_into(
+        anim.evaluate_pose_into(
             tab.anim_playback.clip_index,
             tab.anim_playback.time,
-            &tab.asset.primitives,
             &mut tab.anim_scratch,
         );
         if let Some(renderer) = self.renderer.as_mut() {
-            renderer.update_animated_geometry(tab_id, &tab.anim_scratch.output_vertices);
+            renderer.update_animation_pose(
+                tab_id,
+                tab.anim_scratch.worlds(),
+                tab.anim_scratch.gpu_joint_matrices(),
+            );
         }
     }
 
@@ -1258,7 +1416,7 @@ impl App {
             if actions.reload_active
                 && let Some(path) = self.active_tab().and_then(|t| t.asset.path.clone())
             {
-                let _ = self.load_path(&path, false);
+                self.spawn_background_load(path, false, None);
                 needs_extra_redraw = true;
             }
             if actions.reset_camera {
@@ -1337,7 +1495,7 @@ impl App {
             eprintln!("render error: {err}");
         }
 
-        if needs_extra_redraw || keep_animating {
+        if needs_extra_redraw || keep_animating || !self.pending_loads.is_empty() {
             window.request_redraw();
         }
     }
@@ -1381,7 +1539,7 @@ impl ApplicationHandler<AppEvent> for App {
         #[cfg(target_os = "macos")]
         initial.extend(macos::take_pending_open_files());
         for path in initial {
-            let _ = self.load_path(&path, true);
+            self.spawn_background_load(path, true, None);
         }
     }
 
@@ -1396,6 +1554,9 @@ impl ApplicationHandler<AppEvent> for App {
                     self.hot_reload_tab(tab_id);
                 }
             }
+            AppEvent::AssetLoaded(msg) => {
+                self.handle_background_load_result(*msg);
+            }
             #[cfg(target_os = "macos")]
             AppEvent::OpenFiles(paths) => {
                 self.open_paths(&paths);
@@ -1407,7 +1568,7 @@ impl ApplicationHandler<AppEvent> for App {
             #[cfg(target_os = "macos")]
             AppEvent::ReloadActive => {
                 if let Some(path) = self.active_tab().and_then(|t| t.asset.path.clone()) {
-                    let _ = self.load_path(&path, false);
+                    self.spawn_background_load(path, false, None);
                 }
             }
             #[cfg(target_os = "macos")]
@@ -1465,7 +1626,7 @@ impl ApplicationHandler<AppEvent> for App {
                 if is_image_path(&path) {
                     let _ = self.attach_texture_to_active_tab(&path, None, None);
                 } else {
-                    let _ = self.load_path(&path, true);
+                    self.spawn_background_load(path, true, None);
                 }
             }
             WindowEvent::ModifiersChanged(mods) => {
@@ -1539,7 +1700,7 @@ impl ApplicationHandler<AppEvent> for App {
                     }
                     if cmd_or_ctrl && code == KeyCode::KeyR {
                         if let Some(path) = self.active_tab().and_then(|t| t.asset.path.clone()) {
-                            let _ = self.load_path(&path, false);
+                            self.spawn_background_load(path, false, None);
                         }
                         return;
                     }

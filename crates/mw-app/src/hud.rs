@@ -64,6 +64,7 @@ pub struct HudState {
     pub validation_open: bool,
     pub budget_editor_open: bool,
     pub hovering_file: bool,
+    pub loading_label: Option<String>,
     pub last_error: Option<String>,
     pub mcp_port: Option<u16>,
     pub copied_notice_frames: u8,
@@ -79,6 +80,7 @@ impl Default for HudState {
             validation_open: true,
             budget_editor_open: false,
             hovering_file: false,
+            loading_label: None,
             last_error: None,
             mcp_port: None,
             copied_notice_frames: 0,
@@ -264,6 +266,14 @@ pub fn draw_hud(
                                 .small()
                                 .color(Color32::from_rgb(110, 210, 155)),
                         );
+                    }
+                    if let Some(loading) = &hud.loading_label {
+                        ui.label(
+                            RichText::new(loading)
+                                .small()
+                                .color(Color32::from_rgb(130, 195, 255)),
+                        );
+                        ui.add(egui::Spinner::new().size(13.0));
                     }
                 });
             });
