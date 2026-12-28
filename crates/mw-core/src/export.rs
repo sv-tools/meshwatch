@@ -1,6 +1,7 @@
 use crate::asset::{LoadedAsset, TextureData};
 use glam::Vec3;
 use image::{ImageBuffer, ImageFormat, Rgba};
+use rayon::prelude::*;
 use serde_json::{Value, json};
 use std::fs::File;
 use std::io::{BufWriter, Cursor, Write};
@@ -258,24 +259,54 @@ pub fn encode_glb_bytes(asset: &LoadedAsset) -> Result<Vec<u8>, ExportError> {
         return Err(ExportError::EmptyAsset);
     }
 
-    // Embed all loaded textures as PNG bufferViews (zero-copy borrow of tex.rgba8)
+    // Embed all loaded textures as PNG bufferViews (parallelized across cores via rayon)
     let mut gltf_images = Vec::with_capacity(asset.textures.len());
     let mut gltf_textures = Vec::with_capacity(asset.textures.len());
-    for tex in &asset.textures {
-        align_bin(&mut bin);
-        let tex_off = bin.len();
-        encode_texture_png_into(tex, &mut bin)?;
-        let bv = push_view_meta(&mut buffer_views, tex_off, bin.len() - tex_off, None);
-        let img_idx = gltf_images.len();
-        let mut img_obj = json!({
-            "bufferView": bv,
-            "mimeType": "image/png",
-        });
-        if let Some(name) = &tex.name {
-            img_obj["name"] = json!(name);
+    if asset.textures.len() >= 2 {
+        let encoded_pngs: Vec<Vec<u8>> = asset
+            .textures
+            .par_iter()
+            .map(|tex| {
+                let mut buf = Vec::new();
+                encode_texture_png_into(tex, &mut buf)?;
+                Ok(buf)
+            })
+            .collect::<Result<Vec<_>, ExportError>>()?;
+        let total_png_bytes: usize = encoded_pngs.iter().map(|b| b.len() + 4).sum();
+        bin.reserve(total_png_bytes);
+        for (tex, png_bytes) in asset.textures.iter().zip(encoded_pngs) {
+            align_bin(&mut bin);
+            let tex_off = bin.len();
+            bin.extend_from_slice(&png_bytes);
+            let bv = push_view_meta(&mut buffer_views, tex_off, png_bytes.len(), None);
+            let img_idx = gltf_images.len();
+            let mut img_obj = json!({
+                "bufferView": bv,
+                "mimeType": "image/png",
+            });
+            if let Some(name) = &tex.name {
+                img_obj["name"] = json!(name);
+            }
+            gltf_images.push(img_obj);
+            gltf_textures.push(json!({ "source": img_idx }));
         }
-        gltf_images.push(img_obj);
-        gltf_textures.push(json!({ "source": img_idx }));
+    } else {
+        for tex in &asset.textures {
+            align_bin(&mut bin);
+            let tex_off = bin.len();
+            encode_texture_png_into(tex, &mut bin)?;
+            let bv = push_view_meta(&mut buffer_views, tex_off, bin.len() - tex_off, None);
+            let img_idx = gltf_images.len();
+            let mut img_obj = json!({
+                "bufferView": bv,
+                "mimeType": "image/png",
+            });
+            if let Some(name) = &tex.name {
+                img_obj["name"] = json!(name);
+            }
+            gltf_images.push(img_obj);
+            gltf_textures.push(json!({ "source": img_idx }));
+        }
     }
 
     // Serialize materials
@@ -394,13 +425,14 @@ pub fn export_obj(asset: &LoadedAsset, path: impl AsRef<Path>) -> Result<(), Exp
         .map(|(idx, mat)| sanitize_obj_name(&mat.name, idx))
         .collect();
 
-    // Write companion .mtl (and any referenced base-color textures as PNGs)
+    // Write companion .mtl (and any referenced base-color textures as PNGs in parallel)
     if !asset.materials.is_empty() {
         let mut mtl_out = create_buffered_file(&mtl_path)?;
         let map_io = |source| ExportError::Io {
             path: mtl_path.clone(),
             source,
         };
+        let mut tex_jobs: Vec<(&TextureData, PathBuf)> = Vec::new();
         writeln!(mtl_out, "# Exported by meshwatch").map_err(map_io)?;
         for (idx, mat) in asset.materials.iter().enumerate() {
             let safe_name = &safe_mat_names[idx];
@@ -416,13 +448,25 @@ pub fn export_obj(asset: &LoadedAsset, path: impl AsRef<Path>) -> Result<(), Exp
                 && let Some(tex) = asset.textures.get(tex_idx)
             {
                 let tex_file = format!("{base_stem}_{safe_name}_albedo.png");
-                let mut png_bytes = Vec::new();
-                encode_texture_png_into(tex, &mut png_bytes)?;
-                write_file_bytes(&out_dir.join(&tex_file), &png_bytes)?;
+                tex_jobs.push((tex, out_dir.join(&tex_file)));
                 writeln!(mtl_out, "map_Kd {tex_file}").map_err(map_io)?;
             }
         }
         mtl_out.flush().map_err(map_io)?;
+
+        if tex_jobs.len() >= 2 {
+            tex_jobs.par_iter().try_for_each(|(tex, dest_path)| {
+                let mut png_bytes = Vec::new();
+                encode_texture_png_into(tex, &mut png_bytes)?;
+                write_file_bytes(dest_path, &png_bytes)
+            })?;
+        } else {
+            for (tex, dest_path) in tex_jobs {
+                let mut png_bytes = Vec::new();
+                encode_texture_png_into(tex, &mut png_bytes)?;
+                write_file_bytes(&dest_path, &png_bytes)?;
+            }
+        }
     }
 
     let mut obj_out = create_buffered_file(obj_path)?;

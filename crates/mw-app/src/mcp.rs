@@ -21,10 +21,39 @@ pub enum MenuExportKind {
     ReportJson,
 }
 
+pub struct LoadedBackgroundAsset {
+    pub asset: mw_core::LoadedAsset,
+    pub resolved_preset: mw_core::ResolvedPreset,
+    pub preset_error: Option<String>,
+    pub report: mw_core::ValidationReport,
+}
+
+pub struct BackgroundLoadResult {
+    pub request_id: u64,
+    pub path: PathBuf,
+    pub canonical_path: PathBuf,
+    pub frame_camera: bool,
+    pub hot_reload_tab_id: Option<u64>,
+    pub result: Result<LoadedBackgroundAsset, String>,
+}
+
+impl std::fmt::Debug for BackgroundLoadResult {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("BackgroundLoadResult")
+            .field("request_id", &self.request_id)
+            .field("path", &self.path)
+            .field("frame_camera", &self.frame_camera)
+            .field("hot_reload_tab_id", &self.hot_reload_tab_id)
+            .field("ok", &self.result.is_ok())
+            .finish()
+    }
+}
+
 #[derive(Debug)]
 pub enum AppEvent {
     Mcp(McpRequest),
     HotReloadTab(u64),
+    AssetLoaded(Box<BackgroundLoadResult>),
     #[cfg(target_os = "macos")]
     OpenFiles(Vec<PathBuf>),
     #[cfg(target_os = "macos")]

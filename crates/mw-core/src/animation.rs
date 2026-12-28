@@ -1,5 +1,8 @@
 use crate::asset::{MeshPrimitive, Vertex};
 use glam::{Mat3, Mat4, Quat, Vec3};
+use rayon::prelude::*;
+
+const PARALLEL_SKIN_VERTEX_THRESHOLD: usize = 16_384;
 
 /// glTF animation sampler interpolation mode.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -72,7 +75,21 @@ pub struct AnimationScratch {
     worlds: Vec<Mat4>,
     computed: Vec<bool>,
     skin_matrices: Vec<Vec<Mat4>>,
+    gpu_joint_matrices: Vec<[[f32; 4]; 4]>,
     pub output_vertices: Vec<Vec<Vertex>>,
+}
+
+impl AnimationScratch {
+    /// World-space node transform matrices from the most recent pose evaluation.
+    pub fn worlds(&self) -> &[Mat4] {
+        &self.worlds
+    }
+
+    /// Flattened column-major joint palette (`joint_world * inverse_bind_matrix`) across all skins
+    /// for zero-copy GPU skinning uploads.
+    pub fn gpu_joint_matrices(&self) -> &[[[f32; 4]; 4]] {
+        &self.gpu_joint_matrices
+    }
 }
 
 /// Complete animation & skinning data attached to an animated `LoadedAsset`.
@@ -163,6 +180,47 @@ impl AnimationData {
         }
     }
 
+    /// Evaluates world-space node transforms and flattened skin joint matrices into `scratch`
+    /// for zero-copy GPU vertex skinning (~1-2 KB upload per frame instead of full vertex streams).
+    pub fn evaluate_pose_into(&self, clip_index: usize, time: f32, scratch: &mut AnimationScratch) {
+        self.evaluate_world_transforms_into(clip_index, time, scratch);
+
+        let total_joints = self.total_skin_joints();
+        scratch.gpu_joint_matrices.clear();
+        scratch.gpu_joint_matrices.reserve(total_joints);
+        for skin in &self.skins {
+            for (j_idx, &node_idx) in skin.joints.iter().enumerate() {
+                let joint_world = scratch
+                    .worlds
+                    .get(node_idx)
+                    .copied()
+                    .unwrap_or(Mat4::IDENTITY);
+                let inv_bind = skin
+                    .inverse_bind_matrices
+                    .get(j_idx)
+                    .copied()
+                    .unwrap_or(Mat4::IDENTITY);
+                scratch
+                    .gpu_joint_matrices
+                    .push((joint_world * inv_bind).to_cols_array_2d());
+            }
+        }
+    }
+
+    /// Total number of joint palette entries across all skins in this asset.
+    pub fn total_skin_joints(&self) -> usize {
+        self.skins.iter().map(|s| s.joints.len()).sum()
+    }
+
+    /// Starting index of `skin_index` within the flattened `gpu_joint_matrices` palette.
+    pub fn skin_joint_offset(&self, skin_index: usize) -> u32 {
+        self.skins
+            .iter()
+            .take(skin_index)
+            .map(|s| s.joints.len())
+            .sum::<usize>() as u32
+    }
+
     /// Evaluates world-space transform matrices for every scene node at `time` seconds in `clip_index`.
     pub fn evaluate_world_transforms(&self, clip_index: usize, time: f32) -> Vec<Mat4> {
         let mut scratch = AnimationScratch::default();
@@ -235,12 +293,7 @@ impl AnimationData {
                     .copied()
                     .unwrap_or(Mat4::IDENTITY);
 
-                for ((v, &j), &w) in binding
-                    .local_vertices
-                    .iter()
-                    .zip(binding.joints.iter())
-                    .zip(binding.weights.iter())
-                {
+                let skin_one = |((v, &j), &w): ((&Vertex, &[u16; 4]), &[f32; 4])| {
                     let w_sum = w[0] + w[1] + w[2] + w[3];
                     let skin_mat = if w_sum > 1e-6 {
                         let inv_sum = 1.0 / w_sum;
@@ -257,7 +310,26 @@ impl AnimationData {
                     } else {
                         fallback_world
                     };
-                    out.push(transform_vertex_fast(v, skin_mat));
+                    transform_vertex_fast(v, skin_mat)
+                };
+
+                if v_len >= PARALLEL_SKIN_VERTEX_THRESHOLD {
+                    binding
+                        .local_vertices
+                        .par_iter()
+                        .zip(binding.joints.par_iter())
+                        .zip(binding.weights.par_iter())
+                        .map(skin_one)
+                        .collect_into_vec(out);
+                } else {
+                    for item in binding
+                        .local_vertices
+                        .iter()
+                        .zip(binding.joints.iter())
+                        .zip(binding.weights.iter())
+                    {
+                        out.push(skin_one(item));
+                    }
                 }
                 continue;
             }

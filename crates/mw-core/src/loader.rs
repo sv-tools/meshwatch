@@ -9,6 +9,7 @@ use crate::asset::{
 use crate::topology::analyze_topology;
 use glam::{Mat3, Mat4, Quat, Vec2, Vec3};
 use gltf::mesh::Mode;
+use rayon::prelude::*;
 use std::io::Cursor;
 use std::path::{Path, PathBuf};
 use thiserror::Error;
@@ -528,42 +529,11 @@ fn load_document_images(
         }
     }
 
-    // Parallelize full pixel decoding across cores using std::thread::scope (zero external crates).
+    // Parallelize full pixel decoding across cores via rayon work-stealing.
     let outputs: Vec<ImageJobOutput> = if decode_pixels && jobs.len() >= 2 {
-        let max_threads = std::thread::available_parallelism()
-            .map(|n| n.get())
-            .unwrap_or(1)
-            .min(jobs.len());
-        if max_threads > 1 {
-            let chunk_size = jobs.len().div_ceil(max_threads);
-            let mut results: Vec<ImageJobOutput> = Vec::with_capacity(jobs.len());
-            std::thread::scope(|s| {
-                let mut handles = Vec::with_capacity(max_threads);
-                let mut iter = jobs.into_iter();
-                loop {
-                    let chunk: Vec<ImageJob<'_>> = iter.by_ref().take(chunk_size).collect();
-                    if chunk.is_empty() {
-                        break;
-                    }
-                    handles.push(s.spawn(move || {
-                        chunk
-                            .into_iter()
-                            .map(|job| execute_image_job(job, true))
-                            .collect::<Vec<_>>()
-                    }));
-                }
-                for h in handles {
-                    if let Ok(part) = h.join() {
-                        results.extend(part);
-                    }
-                }
-            });
-            results
-        } else {
-            jobs.into_iter()
-                .map(|job| execute_image_job(job, decode_pixels))
-                .collect()
-        }
+        jobs.into_par_iter()
+            .map(|job| execute_image_job(job, true))
+            .collect()
     } else {
         jobs.into_iter()
             .map(|job| execute_image_job(job, decode_pixels))
@@ -769,18 +739,13 @@ fn discover_sibling_textures(
 
     let decoded_siblings: Vec<(PathBuf, TextureUsage, Option<DecodedImage>)> =
         if decode_pixels && found.len() >= 2 {
-            std::thread::scope(|s| {
-                let handles: Vec<_> = found
-                    .into_iter()
-                    .map(|(p, usage)| {
-                        s.spawn(move || {
-                            let img = decode_image_file(&p).ok();
-                            (p, usage, img)
-                        })
-                    })
-                    .collect();
-                handles.into_iter().filter_map(|h| h.join().ok()).collect()
-            })
+            found
+                .into_par_iter()
+                .map(|(p, usage)| {
+                    let img = decode_image_file(&p).ok();
+                    (p, usage, img)
+                })
+                .collect()
         } else {
             found
                 .into_iter()

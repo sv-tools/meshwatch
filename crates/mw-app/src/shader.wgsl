@@ -19,6 +19,20 @@ struct MaterialUniform {
     _pad: u32,
 };
 
+struct SkinUniform {
+    node_matrix: mat4x4<f32>,
+    // 0 = static pass-through, 1 = rigid node transform, 2 = skeletal LBS
+    mode: u32,
+    joint_offset: u32,
+    joint_count: u32,
+    _pad: u32,
+};
+
+struct SkinWeight {
+    joints: vec4<u32>,
+    weights: vec4<f32>,
+};
+
 @group(0) @binding(0)
 var<uniform> camera: CameraUniform;
 
@@ -37,6 +51,13 @@ var emissive_tex: texture_2d<f32>;
 @group(1) @binding(6)
 var mat_sampler: sampler;
 
+@group(2) @binding(0)
+var<uniform> skin_info: SkinUniform;
+@group(2) @binding(1)
+var<storage, read> joint_matrices: array<mat4x4<f32>>;
+@group(2) @binding(2)
+var<storage, read> skin_weights: array<SkinWeight>;
+
 struct VertexInput {
     @location(0) position: vec3<f32>,
     @location(1) normal: vec3<f32>,
@@ -52,13 +73,86 @@ struct VertexOutput {
     @location(3) uv: vec2<f32>,
 };
 
+fn cofactor_normal_matrix(c0: vec3<f32>, c1: vec3<f32>, c2: vec3<f32>) -> mat3x3<f32> {
+    let r0 = cross(c1, c2);
+    let r1 = cross(c2, c0);
+    let r2 = cross(c0, c1);
+    let det = dot(c0, r0);
+    if abs(det) <= 1e-8 {
+        return mat3x3<f32>(
+            vec3<f32>(1.0, 0.0, 0.0),
+            vec3<f32>(0.0, 1.0, 0.0),
+            vec3<f32>(0.0, 0.0, 1.0),
+        );
+    }
+    if det < 0.0 {
+        return mat3x3<f32>(-r0, -r1, -r2);
+    }
+    return mat3x3<f32>(r0, r1, r2);
+}
+
+fn safe_normalize(v: vec3<f32>, fallback: vec3<f32>) -> vec3<f32> {
+    let len_sq = dot(v, v);
+    if len_sq > 1e-12 {
+        return v * inverseSqrt(len_sq);
+    }
+    return fallback;
+}
+
 @vertex
-fn vs_main(in: VertexInput) -> VertexOutput {
+fn vs_main(in: VertexInput, @builtin(vertex_index) vid: u32) -> VertexOutput {
+    var world_pos = in.position;
+    var world_normal = safe_normalize(in.normal, vec3<f32>(0.0, 1.0, 0.0));
+    var world_tangent = in.tangent;
+
+    if skin_info.mode != 0u {
+        var m = skin_info.node_matrix;
+        if skin_info.mode == 2u {
+            let sw = skin_weights[vid];
+            let w = sw.weights;
+            let w_sum = w.x + w.y + w.z + w.w;
+            if w_sum > 1e-6 {
+                let nw = w * (1.0 / w_sum);
+                var acc = mat4x4<f32>(
+                    vec4<f32>(0.0),
+                    vec4<f32>(0.0),
+                    vec4<f32>(0.0),
+                    vec4<f32>(0.0),
+                );
+                let base = skin_info.joint_offset;
+                let count = skin_info.joint_count;
+                if nw.x > 0.0 && sw.joints.x < count {
+                    acc = acc + joint_matrices[base + sw.joints.x] * nw.x;
+                }
+                if nw.y > 0.0 && sw.joints.y < count {
+                    acc = acc + joint_matrices[base + sw.joints.y] * nw.y;
+                }
+                if nw.z > 0.0 && sw.joints.z < count {
+                    acc = acc + joint_matrices[base + sw.joints.z] * nw.z;
+                }
+                if nw.w > 0.0 && sw.joints.w < count {
+                    acc = acc + joint_matrices[base + sw.joints.w] * nw.w;
+                }
+                m = acc;
+            }
+        }
+
+        world_pos = (m * vec4<f32>(in.position, 1.0)).xyz;
+        let c0 = m[0].xyz;
+        let c1 = m[1].xyz;
+        let c2 = m[2].xyz;
+        let linear = mat3x3<f32>(c0, c1, c2);
+        let normal_mat = cofactor_normal_matrix(c0, c1, c2);
+        world_normal = safe_normalize(normal_mat * in.normal, vec3<f32>(0.0, 1.0, 0.0));
+        let tan_dir = safe_normalize(linear * in.tangent.xyz, vec3<f32>(1.0, 0.0, 0.0));
+        world_tangent = vec4<f32>(tan_dir, in.tangent.w);
+    }
+
     var out: VertexOutput;
-    out.clip_position = camera.view_proj * vec4<f32>(in.position, 1.0);
-    out.world_pos = in.position;
-    out.world_normal = normalize(in.normal);
-    out.world_tangent = in.tangent;
+    out.clip_position = camera.view_proj * vec4<f32>(world_pos, 1.0);
+    out.world_pos = world_pos;
+    out.world_normal = world_normal;
+    out.world_tangent = world_tangent;
     out.uv = in.uv;
     return out;
 }
