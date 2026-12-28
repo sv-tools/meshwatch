@@ -2120,6 +2120,7 @@ impl ApplicationHandler<AppEvent> for App {
             macos::install_app_icon_and_menus(proxy, self.recent.entries());
         }
 
+        #[cfg_attr(not(target_os = "macos"), allow(unused_mut))]
         let mut initial = std::mem::take(&mut self.initial_paths);
         #[cfg(target_os = "macos")]
         initial.extend(macos::take_pending_open_files());
@@ -2395,8 +2396,10 @@ fn load_embedded_window_icon() -> Option<winit::window::Icon> {
     let rgba = match info.color_type {
         png::ColorType::Rgba => raw.to_vec(),
         png::ColorType::Rgb => raw
-            .chunks_exact(3)
-            .flat_map(|c| [c[0], c[1], c[2], 255])
+            .as_chunks::<3>()
+            .0
+            .iter()
+            .flat_map(|&[r, g, b]| [r, g, b, 255])
             .collect(),
         _ => return None,
     };
