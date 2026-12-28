@@ -1,0 +1,63 @@
+name: Bug Report
+description: Report a crash, rendering issue, or validation bug in meshwatch.
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: textarea
+    id: summary
+    attributes:
+      label: What happened?
+      description: Describe the bug and what you expected to happen.
+      placeholder: e.g. Opening a .glb exported from Blender 4.3 with external PNG textures shows...
+    validations:
+      required: true
+
+  - type: textarea
+    id: repro
+    attributes:
+      label: Steps to reproduce
+      description: Minimal steps to reproduce the issue.
+      placeholder: |
+        1. Run `meshwatch path/to/model.glb`
+        2. Switch to Normal view (key `3`)
+        3. Observe...
+    validations:
+      required: true
+
+  - type: dropdown
+    id: platform
+    attributes:
+      label: Platform
+      options:
+        - macOS (Apple Silicon)
+        - macOS (Intel)
+        - Linux (mw-cli / mw-core)
+        - Other
+    validations:
+      required: true
+
+  - type: input
+    id: version
+    attributes:
+      label: meshwatch version / commit
+      description: Output of `meshwatch-cli --version` or git commit SHA.
+      placeholder: "0.1.0"
+    validations:
+      required: false
+
+  - type: input
+    id: exporter
+    attributes:
+      label: Asset source / exporter (if applicable)
+      placeholder: "e.g. Blender 4.3 glTF exporter, Blockbench, custom tool"
+    validations:
+      required: false
+
+  - type: textarea
+    id: logs
+    attributes:
+      label: CLI inspect output or logs
+      description: Paste output from `meshwatch-cli inspect <file.glb>` or any error logs.
+      render: text
+    validations:
+      required: false
